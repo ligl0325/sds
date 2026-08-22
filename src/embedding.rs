@@ -9,6 +9,8 @@
 use anyhow::{Context, bail};
 use serde::Deserialize;
 
+use crate::index::SdsIndex;
+
 const ENV_URL: &str = "SDS_EMBED_URL";
 const ENV_MODEL: &str = "SDS_EMBED_MODEL";
 const ENV_DIM: &str = "SDS_EMBED_DIM";
@@ -171,6 +173,129 @@ impl Embedder for HttpEmbedder {
             Ok(resp.data.into_iter().map(|d| d.embedding).collect())
         }
     }
+}
+
+// ── 共享检索路由：CLI 与 MCP server 复用同一套 auto/lexical 降级逻辑 ──
+
+/// embedding 降级统一提示前缀。
+pub const EMBED_FALLBACK_MSG: &str = "[sds] embedding 不可用，已降级词法检索";
+
+/// 检索模式：`auto` 尝试混合检索，失败静默降级词法；`lexical` 强制词法。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchMode {
+    Auto,
+    Lexical,
+}
+
+impl SearchMode {
+    /// 解析模式字符串；未知值返回 None。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "auto" => Some(Self::Auto),
+            "lexical" => Some(Self::Lexical),
+            _ => None,
+        }
+    }
+}
+
+/// 查询向量构建结果。
+///
+/// - `vector = Some` → 走混合（hybrid）检索；
+/// - `vector = None` → 走纯词法；`notice` 仅在"已回填向量但 embedding 不可用"
+///   这类值得告知用户的场景给出，纯词法安装保持静默。
+#[derive(Debug, Default)]
+pub struct QueryVectorPlan {
+    pub vector: Option<Vec<f32>>,
+    pub notice: Option<String>,
+}
+
+impl QueryVectorPlan {
+    /// 实际使用的检索路由名："hybrid" 或 "lexical"。
+    pub fn route(&self) -> &'static str {
+        if self.vector.is_some() {
+            "hybrid"
+        } else {
+            "lexical"
+        }
+    }
+}
+
+/// 为单条查询文本生成向量；任何失败都视为 embedding 不可用。
+pub fn build_query_vector(cfg: EmbedConfig, query: &str) -> anyhow::Result<Vec<f32>> {
+    use crate::embedding::Embedder;
+
+    let embedder = HttpEmbedder::new(cfg)?;
+    let vectors = embedder.embed(&[query.to_string()])?;
+    vectors
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("embedding 服务返回空结果"))
+}
+
+/// auto 模式下为查询构建向量；任何一步不可用都降级为 None。
+///
+/// 与 CLI/MCP 无关的共享逻辑：
+/// 1. lexical 模式或索引没有向量旁车 → 静默跳过（避免白打一次 HTTP）；
+/// 2. 有向量却没配 embedding → notice 提示；
+/// 3. embedding 请求失败 / 维度不匹配 → notice 带 EMBED_FALLBACK_MSG 前缀；
+/// 4. 成功 → vector = Some。
+pub fn try_query_vector(index: &SdsIndex, query: &str, mode: SearchMode) -> QueryVectorPlan {
+    if mode == SearchMode::Lexical || !index.has_vectors() {
+        return QueryVectorPlan::default();
+    }
+
+    let Some(config) = EmbedConfig::load() else {
+        return QueryVectorPlan {
+            vector: None,
+            notice: Some("已回填向量但未配置 embedding，本次为词法检索".to_string()),
+        };
+    };
+
+    match build_query_vector(config, query) {
+        Ok(vector) => match index.vector_dim() {
+            // 查询向量维度必须与向量旁车一致，否则 search_with_vector 会报错；
+            // 维度不匹配同样视为 embedding 不可用，走纯词法而非退出。
+            Some(dim) if dim != vector.len() => QueryVectorPlan {
+                vector: None,
+                notice: Some(format!(
+                    "{EMBED_FALLBACK_MSG}: 查询向量维度 {} 与向量库维度 {} 不符",
+                    vector.len(),
+                    dim
+                )),
+            },
+            _ => QueryVectorPlan {
+                vector: Some(vector),
+                notice: None,
+            },
+        },
+        Err(err) => QueryVectorPlan {
+            vector: None,
+            notice: Some(format!("{EMBED_FALLBACK_MSG}: {err}")),
+        },
+    }
+}
+
+/// status 输出中"向量 / Embedding"两行的格式化。
+///
+/// - 有向量：`向量: {count} 条 × {dim}维 (vectors.bin)`
+/// - 有配置：`Embedding: {url} ({model})`
+/// - 有向量但没配置：`Embedding: 未配置（检索为词法模式）`
+/// - 两者皆无：空串（一行都不显示）
+pub fn format_vector_lines(
+    vector_stats: Option<(usize, usize)>,
+    embed: Option<(&str, &str)>,
+) -> String {
+    let mut lines: Vec<String> = Vec::with_capacity(2);
+    if let Some((count, dim)) = vector_stats {
+        lines.push(format!("向量: {count} 条 × {dim}维 (vectors.bin)"));
+        if embed.is_none() {
+            lines.push("Embedding: 未配置（检索为词法模式）".to_string());
+        }
+    }
+    if let Some((url, model)) = embed {
+        lines.push(format!("Embedding: {url} ({model})"));
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -407,5 +532,178 @@ mod tests {
             "错误应提及非有限值: {err}"
         );
         server.join().unwrap();
+    }
+
+    // ── try_query_vector / format_vector_lines ──
+
+    use crate::index::{SdsIndex, SdsWriter};
+    use crate::vector_store::VectorStore;
+
+    /// 建一个带 1 条文档 + dim 维向量旁车的临时数据目录。
+    fn setup_dir_with_vectors(dim: usize) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let mut writer = SdsWriter::open(dir.path()).expect("初始化索引不应失败");
+        let mem = writer
+            .store_with_options("测试文档内容", "test", "", "fact", 50.0, false)
+            .expect("存入测试文档不应失败");
+        let mut vs = VectorStore::new(dim);
+        vs.upsert(mem.id, &vec![0.5f32; dim])
+            .expect("写入向量不应失败");
+        vs.save(dir.path()).expect("保存向量不应失败");
+        dir
+    }
+
+    #[test]
+    fn search_mode_parse() {
+        assert_eq!(SearchMode::parse("auto"), Some(SearchMode::Auto));
+        assert_eq!(SearchMode::parse("lexical"), Some(SearchMode::Lexical));
+        assert_eq!(SearchMode::parse("hybrid"), None);
+        assert_eq!(SearchMode::parse(""), None);
+    }
+
+    #[test]
+    fn format_vector_lines_four_combinations() {
+        // 有向量 + 有配置：两行
+        assert_eq!(
+            format_vector_lines(
+                Some((6912, 512)),
+                Some(("http://localhost:11434/v1/embeddings", "bge-m3"))
+            ),
+            "向量: 6912 条 × 512维 (vectors.bin)\n\
+             Embedding: http://localhost:11434/v1/embeddings (bge-m3)"
+        );
+        // 有向量 + 无配置：向量行 + 提示词法模式
+        assert_eq!(
+            format_vector_lines(Some((6912, 512)), None),
+            "向量: 6912 条 × 512维 (vectors.bin)\nEmbedding: 未配置（检索为词法模式）"
+        );
+        // 无向量 + 有配置：只显示 Embedding 行
+        assert_eq!(
+            format_vector_lines(None, Some(("http://x/v1", "m"))),
+            "Embedding: http://x/v1 (m)"
+        );
+        // 都无：不显示
+        assert_eq!(format_vector_lines(None, None), "");
+    }
+
+    #[test]
+    fn no_vectors_degrades_silently_even_when_configured() {
+        let _g = EnvGuard::acquire();
+        unsafe {
+            EnvGuard::set(T_URL, "http://env.example.com/v1/embeddings");
+            EnvGuard::set(T_MODEL, "bge-m3");
+            EnvGuard::set(T_DIM, "512");
+        }
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let _writer = SdsWriter::open(dir.path()).expect("初始化索引不应失败");
+        let index = SdsIndex::open_readonly(dir.path()).expect("打开索引不应失败");
+
+        let plan = try_query_vector(&index, "查询", SearchMode::Auto);
+        assert!(plan.vector.is_none());
+        assert!(plan.notice.is_none(), "无向量的纯词法安装应保持静默");
+        assert_eq!(plan.route(), "lexical");
+    }
+
+    #[test]
+    fn vectors_without_config_notices_lexical_fallback() {
+        let _g = EnvGuard::acquire();
+        let home = tempfile::tempdir().expect("创建临时目录");
+        unsafe { std::env::set_var("HOME", home.path()) };
+        let dir = setup_dir_with_vectors(4);
+        let index = SdsIndex::open_readonly(dir.path()).expect("打开索引不应失败");
+
+        let plan = try_query_vector(&index, "查询", SearchMode::Auto);
+        assert!(plan.vector.is_none());
+        let notice = plan.notice.as_deref().expect("有向量但无配置应有降级提示");
+        assert!(notice.contains("未配置"), "提示应提及未配置: {notice}");
+        assert_eq!(plan.route(), "lexical");
+    }
+
+    #[test]
+    fn http_failure_degrades_with_fallback_notice() {
+        let _g = EnvGuard::acquire();
+        // 指向必然拒绝连接的端口
+        unsafe {
+            EnvGuard::set(T_URL, "http://127.0.0.1:9/v1/embeddings");
+            EnvGuard::set(T_MODEL, "bge-m3");
+            EnvGuard::set(T_DIM, "4");
+        }
+        let dir = setup_dir_with_vectors(4);
+        let index = SdsIndex::open_readonly(dir.path()).expect("打开索引不应失败");
+
+        let plan = try_query_vector(&index, "查询", SearchMode::Auto);
+        assert!(plan.vector.is_none());
+        let notice = plan.notice.as_deref().expect("HTTP 失败应有降级提示");
+        assert!(
+            notice.contains(EMBED_FALLBACK_MSG),
+            "提示应带统一降级前缀: {notice}"
+        );
+        assert_eq!(plan.route(), "lexical");
+    }
+
+    #[test]
+    fn dim_mismatch_degrades_with_notice() {
+        let _g = EnvGuard::acquire();
+        // 服务返回 8 维，而向量旁车是 4 维
+        let (addr, server) = spawn_fake_server(
+            r#"{"data":[{"index":0,"embedding":[0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8]}]}"#.to_string(),
+        );
+        unsafe {
+            EnvGuard::set(T_URL, &format!("http://{addr}/v1/embeddings"));
+            EnvGuard::set(T_MODEL, "test-model");
+            EnvGuard::set(T_DIM, "8");
+        }
+        let dir = setup_dir_with_vectors(4);
+        let index = SdsIndex::open_readonly(dir.path()).expect("打开索引不应失败");
+
+        let plan = try_query_vector(&index, "查询", SearchMode::Auto);
+        assert!(plan.vector.is_none());
+        let notice = plan.notice.as_deref().expect("维度不匹配应有降级提示");
+        assert!(notice.contains("不符"), "提示应提及维度不匹配: {notice}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn healthy_config_yields_hybrid_route() {
+        let _g = EnvGuard::acquire();
+        let (addr, server) = spawn_fake_server(
+            r#"{"data":[{"index":0,"embedding":[1.0,0.0,0.0,0.0]}]}"#.to_string(),
+        );
+        unsafe {
+            EnvGuard::set(T_URL, &format!("http://{addr}/v1/embeddings"));
+            EnvGuard::set(T_MODEL, "test-model");
+            EnvGuard::set(T_DIM, "4");
+        }
+        let dir = setup_dir_with_vectors(4);
+        let index = SdsIndex::open_readonly(dir.path()).expect("打开索引不应失败");
+
+        let plan = try_query_vector(&index, "查询", SearchMode::Auto);
+        assert_eq!(plan.vector, Some(vec![1.0, 0.0, 0.0, 0.0]));
+        assert!(plan.notice.is_none());
+        assert_eq!(plan.route(), "hybrid");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn lexical_mode_skips_embedding_entirely() {
+        let _g = EnvGuard::acquire();
+        // 配置齐全且服务健康，但 lexical 模式不应发起请求。
+        // 注意：若实现正确跳过 HTTP，假服务器的 accept() 会永远阻塞，
+        // 因此这里不 join 服务器线程（detached，随进程退出）。
+        let (addr, _server) = spawn_fake_server(
+            r#"{"data":[{"index":0,"embedding":[1.0,0.0,0.0,0.0]}]}"#.to_string(),
+        );
+        unsafe {
+            EnvGuard::set(T_URL, &format!("http://{addr}/v1/embeddings"));
+            EnvGuard::set(T_MODEL, "test-model");
+            EnvGuard::set(T_DIM, "4");
+        }
+        let dir = setup_dir_with_vectors(4);
+        let index = SdsIndex::open_readonly(dir.path()).expect("打开索引不应失败");
+
+        let plan = try_query_vector(&index, "查询", SearchMode::Lexical);
+        assert!(plan.vector.is_none(), "lexical 模式不应生成查询向量");
+        assert!(plan.notice.is_none());
+        assert_eq!(plan.route(), "lexical");
     }
 }

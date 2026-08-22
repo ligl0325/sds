@@ -523,6 +523,11 @@ impl SdsIndex {
     pub fn vector_dim(&self) -> Option<usize> {
         self.vectors.as_ref().map(|vs| vs.dim())
     }
+
+    /// 向量旁车统计 (条数, 维度)；无旁车时返回 None。
+    pub fn vector_stats(&self) -> Option<(usize, usize)> {
+        self.vectors.as_ref().map(|vs| vs.stats())
+    }
 }
 
 /// 时间衰减分：按 180 天半衰指数衰减，越新越接近 1。

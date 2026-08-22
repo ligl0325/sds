@@ -24,14 +24,15 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-// 复用 SDS 的 index 模块
+// 复用 SDS 的 index / embedding 模块
+use sds::embedding::{EmbedConfig, SearchMode, format_vector_lines, try_query_vector};
 use sds::index::{SdsIndex, SdsWriter};
 
 // ── MCP 协议常量 ──
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "sds-mcp";
-const SERVER_VERSION: &str = "0.3.0";
+const SERVER_VERSION: &str = "0.4.0";
 
 // ── JSON-RPC 2.0 消息结构 ──
 
@@ -77,13 +78,19 @@ fn tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: "search".into(),
-            description: "搜索本地知识库，支持中文分词和标签/来源过滤".into(),
+            description: "搜索本地知识库，支持中文分词、标签/来源过滤和向量混合检索".into(),
             input_schema: Some(serde_json::json!({
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
                         "description": "搜索关键词"
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["auto", "lexical"],
+                        "description": "检索模式：auto=自动（已回填向量且 embedding 可用时走混合检索，否则降级词法）；lexical=强制词法。默认 auto",
+                        "default": "auto"
                     },
                     "top": {
                         "type": "number",
@@ -170,14 +177,32 @@ fn execute_tool(data_dir: &Path, name: &str, args: &Value) -> Result<Value> {
             let top = args["top"].as_u64().unwrap_or(10) as usize;
             let tag = args["tag"].as_str();
             let source = args["source"].as_str();
+            let mode_raw = args["mode"].as_str().unwrap_or("auto");
+            let mode = SearchMode::parse(mode_raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "search: 无效的 mode '{mode_raw}'（可选 auto / lexical，默认 auto）"
+                )
+            })?;
 
             let index = SdsIndex::open_readonly(data_dir)?;
-            let results = index.search(query, top, tag, source)?;
+            // 与 CLI sds search 共用同一套 auto/lexical 降级逻辑
+            let plan = try_query_vector(&index, query, mode);
+            let results = match plan.vector.as_deref() {
+                Some(query_vector) => {
+                    index.search_with_vector(query, top, tag, source, Some(query_vector))?
+                }
+                None => index.search(query, top, tag, source)?,
+            };
+            let text = serde_json::to_string_pretty(&serde_json::json!({
+                // 实际使用的检索路由：hybrid=向量混合检索；lexical=纯词法
+                "_mode": plan.route(),
+                "results": results,
+            }))?;
             Ok(serde_json::json!({
                 "content": [
                     {
                         "type": "text",
-                        "text": serde_json::to_string_pretty(&results)?
+                        "text": text
                     }
                 ]
             }))
@@ -211,14 +236,26 @@ fn execute_tool(data_dir: &Path, name: &str, args: &Value) -> Result<Value> {
         "status" => {
             let index = SdsIndex::open_readonly(data_dir)?;
             let status = index.status();
+            // 与 CLI sds status 一致：按需追加向量旁车 / embedding 配置信息
+            let vector_lines = format_vector_lines(
+                index.vector_stats(),
+                EmbedConfig::load()
+                    .as_ref()
+                    .map(|cfg| (cfg.url.as_str(), cfg.model.as_str())),
+            );
+            let mut text = format!(
+                "文档总数: {}\n索引大小: {}\n索引路径: {}",
+                status.memories, status.index_size, status.index_path
+            );
+            for line in vector_lines.lines() {
+                text.push('\n');
+                text.push_str(line);
+            }
             Ok(serde_json::json!({
                 "content": [
                     {
                         "type": "text",
-                        "text": format!(
-                            "文档总数: {}\n索引大小: {}\n索引路径: {}",
-                            status.memories, status.index_size, status.index_path
-                        )
+                        "text": text
                     }
                 ]
             }))

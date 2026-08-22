@@ -1,5 +1,7 @@
 use sds::backfill::backfill;
-use sds::embedding::{EmbedConfig, HttpEmbedder};
+use sds::embedding::{
+    EmbedConfig, HttpEmbedder, SearchMode, format_vector_lines, try_query_vector,
+};
 use sds::index::{SdsIndex, SdsWriter};
 use sds::vector_store::VectorStore;
 use std::path::PathBuf;
@@ -445,20 +447,6 @@ fn truncate(text: &str, max_chars: usize) -> String {
 
 // ── 命令实现 ──
 
-/// 为单条查询文本生成向量；任何失败都视为 embedding 不可用。
-fn build_query_vector(cfg: EmbedConfig, query: &str) -> anyhow::Result<Vec<f32>> {
-    use sds::embedding::Embedder;
-
-    let embedder = HttpEmbedder::new(cfg)?;
-    let vectors = embedder.embed(&[query.to_string()])?;
-    vectors
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("embedding 服务返回空结果"))
-}
-
-const EMBED_FALLBACK_MSG: &str = "[sds] embedding 不可用，已降级词法检索";
-
 fn cmd_embed(
     writer: &mut SdsWriter,
     data_dir: &std::path::Path,
@@ -568,46 +556,19 @@ fn cmd_search(
         return Err(anyhow::anyhow!("查询不能为空"));
     }
 
-    // auto 模式：尝试为查询生成向量；任何一步失败都降级为纯词法。
-    // 索引里没有向量时直接跳过，避免白打一次 embedding HTTP 请求（lazy）。
-    let query_vector = if mode == "lexical" || !index.has_vectors() {
-        None
-    } else {
-        // 已回填向量却没配 embedding 时给一行降级提示；
-        // 无向量的纯词法安装保持静默。
-        let config = match EmbedConfig::load() {
-            Some(config) => Some(config),
-            None => {
-                eprintln!("[sds] 已回填向量但未配置 embedding，本次为词法检索");
-                None
-            }
-        };
-        config.and_then(|cfg| match build_query_vector(cfg, query) {
-            Ok(vector) => Some(vector),
-            Err(err) => {
-                eprintln!("{EMBED_FALLBACK_MSG}: {err}");
-                None
-            }
-        })
-    };
-    // 查询向量维度必须与向量旁车一致，否则 search_with_vector 会报错；
-    // 维度不匹配同样视为 embedding 不可用，走纯词法而非退出。
-    let query_vector = query_vector.and_then(|vector| match index.vector_dim() {
-        Some(dim) if dim != vector.len() => {
-            eprintln!(
-                "{EMBED_FALLBACK_MSG}: 查询向量维度 {} 与向量库维度 {} 不符",
-                vector.len(),
-                dim
-            );
-            None
-        }
-        _ => Some(vector),
-    });
+    // auto 模式：尝试为查询生成向量；任何一步失败都降级为纯词法（共享逻辑见
+    // sds::embedding::try_query_vector，与 MCP server 保持同一实现）。
+    let mode = SearchMode::parse(mode).unwrap_or(SearchMode::Auto);
+    let plan = try_query_vector(index, query, mode);
+    if let Some(notice) = &plan.notice {
+        eprintln!("{notice}");
+    }
 
-    let results = if let Some(qv) = query_vector.as_deref() {
-        index.search_with_vector(query, top, tag, source, Some(qv))?
-    } else {
-        index.search(query, top, tag, source)?
+    let results = match plan.vector.as_deref() {
+        Some(query_vector) => {
+            index.search_with_vector(query, top, tag, source, Some(query_vector))?
+        }
+        None => index.search(query, top, tag, source)?,
     };
     if json {
         println!("{}", serde_json::to_string_pretty(&results)?);
@@ -716,6 +677,18 @@ fn cmd_status(index: &SdsIndex, json: bool) -> anyhow::Result<()> {
         println!("  Schema: v{}", status.schema_version);
         println!("  路径: {}", status.index_path);
         println!("  引擎: Tantivy + jieba 中文分词 (无需 GPU)");
+        // 向量旁车 / embedding 配置：按需显示，两者皆无则不占行
+        let vector_stats = index.vector_stats();
+        let embed_info = EmbedConfig::load().map(|cfg| (cfg.url.clone(), cfg.model.clone()));
+        let vector_lines = format_vector_lines(
+            vector_stats,
+            embed_info
+                .as_ref()
+                .map(|(url, model)| (url.as_str(), model.as_str())),
+        );
+        for line in vector_lines.lines() {
+            println!("  {line}");
+        }
     }
     Ok(())
 }
