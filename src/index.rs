@@ -4,6 +4,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 use crate::metadata::{MemoryMeta, MetadataStore, text_hash};
+use crate::vector_store::VectorStore;
 use cang_jie::CangJieTokenizer;
 use fs2::FileExt;
 use tantivy::index::SegmentId;
@@ -33,6 +34,9 @@ pub struct Memory {
     pub importance: f64,
 }
 
+/// RRF 融合常数 k：rank 从 0 计，贡献 1/(k+rank)。
+const RRF_K: f64 = 60.0;
+
 /// 只读索引句柄：不创建 IndexWriter，也不获取独占锁。
 pub struct SdsIndex {
     index: Index,
@@ -41,6 +45,8 @@ pub struct SdsIndex {
     data_dir: PathBuf,
     schema_version: u32,
     metadata: MetadataStore,
+    /// 向量旁车；None 表示数据目录无 vectors.bin（纯词法模式）。
+    vectors: Option<VectorStore>,
 }
 
 /// 写入索引句柄：持有进程级文件锁和 Tantivy IndexWriter。
@@ -173,6 +179,7 @@ impl SdsIndex {
             .reader_builder()
             .reload_policy(ReloadPolicy::OnCommitWithDelay)
             .try_into()?;
+        let vectors = VectorStore::open(data_dir)?;
 
         Ok(Self {
             index,
@@ -181,6 +188,7 @@ impl SdsIndex {
             data_dir: data_dir.to_path_buf(),
             schema_version,
             metadata,
+            vectors,
         })
     }
 
@@ -190,6 +198,19 @@ impl SdsIndex {
         top_k: usize,
         tag: Option<&str>,
         source: Option<&str>,
+    ) -> anyhow::Result<Vec<Memory>> {
+        self.search_with_vector(query, top_k, tag, source, None)
+    }
+
+    /// 混合检索入口：词法路径照旧；当向量旁车存在且调用方传入查询向量时，
+    /// 追加语义召回并做 RRF 融合，否则行为与纯词法完全一致。
+    pub fn search_with_vector(
+        &self,
+        query: &str,
+        top_k: usize,
+        tag: Option<&str>,
+        source: Option<&str>,
+        query_vector: Option<&[f32]>,
     ) -> anyhow::Result<Vec<Memory>> {
         use tantivy::collector::TopDocs;
 
@@ -234,6 +255,64 @@ impl SdsIndex {
         )?;
         let mut results = self.build_memory_list(&top_docs)?;
         self.rerank_memory_list(&mut results);
+
+        match (self.vectors.as_ref(), query_vector) {
+            (Some(_), Some(q_vec)) => {
+                let semantic = self.semantic_search(q_vec, top_k.max(1), tag, source)?;
+                let mut fused = rrf_fuse(results, semantic);
+                fused.truncate(top_k.max(1));
+                Ok(fused)
+            }
+            _ => {
+                results.truncate(top_k.max(1));
+                Ok(results)
+            }
+        }
+    }
+
+    /// 语义检索：余弦暴力召回 → 按 id 取回 Memory → tag/source 过滤。
+    ///
+    /// 向量层没有 tag/source 字段，过滤只能在取回后做，
+    /// 因此候选数放大为 `top_k*10`（至少 100），过滤后截断 top_k。
+    pub fn semantic_search(
+        &self,
+        q_vec: &[f32],
+        top_k: usize,
+        tag: Option<&str>,
+        source: Option<&str>,
+    ) -> anyhow::Result<Vec<Memory>> {
+        let Some(vector_store) = self.vectors.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let candidate_limit = top_k.max(1).saturating_mul(10).max(100);
+        let hits = vector_store.search_cosine(q_vec, candidate_limit)?;
+        if hits.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let wanted: std::collections::HashSet<u64> = hits.iter().map(|(id, _)| *id).collect();
+        // 数据量小：全量扫描一次建 id->Memory 映射，避免逐 id 查询。
+        let mut by_id: std::collections::HashMap<u64, Memory> = std::collections::HashMap::new();
+        for memory in self.export_all()? {
+            if wanted.contains(&memory.id) {
+                by_id.insert(memory.id, memory);
+            }
+        }
+
+        let mut results = Vec::with_capacity(hits.len());
+        for (id, cosine) in hits {
+            let Some(mut memory) = by_id.remove(&id) else {
+                continue;
+            };
+            if tag.is_some_and(|tag| !memory.tags.contains(tag)) {
+                continue;
+            }
+            if source.is_some_and(|source| !memory.source.contains(source)) {
+                continue;
+            }
+            memory.score = Some(f64::from(cosine));
+            results.push(memory);
+        }
         results.truncate(top_k.max(1));
         Ok(results)
     }
@@ -421,10 +500,11 @@ impl SdsIndex {
         for memory in results.iter_mut() {
             let bm25 = memory.score.unwrap_or(0.0);
             let bm25_norm = if max_bm25 > 0.0 { bm25 / max_bm25 } else { 0.0 };
-            let age_days = ((now - memory.created_at) / 86_400.0).max(0.0);
-            let recency = (-age_days / 180.0).exp();
-            let importance = (memory.importance / 100.0).clamp(0.0, 1.0);
-            memory.score = Some(0.55 * bm25_norm + 0.20 * recency + 0.25 * importance);
+            memory.score = Some(
+                0.55 * bm25_norm
+                    + 0.20 * recency_score(memory.created_at, now)
+                    + 0.25 * importance_score(memory.importance),
+            );
         }
         results.sort_by(|left, right| {
             right
@@ -433,6 +513,69 @@ impl SdsIndex {
                 .total_cmp(&left.score.unwrap_or(0.0))
         });
     }
+
+    /// 是否加载了向量旁车。
+    pub fn has_vectors(&self) -> bool {
+        self.vectors.is_some()
+    }
+
+    /// 向量旁车维度（无旁车时返回 None）。
+    pub fn vector_dim(&self) -> Option<usize> {
+        self.vectors.as_ref().map(|vs| vs.dim())
+    }
+}
+
+/// 时间衰减分：按 180 天半衰指数衰减，越新越接近 1。
+fn recency_score(created_at: f64, now: f64) -> f64 {
+    let age_days = ((now - created_at) / 86_400.0).max(0.0);
+    (-age_days / 180.0).exp()
+}
+
+/// 重要度归一分：importance/100，截断到 [0,1]。
+fn importance_score(importance: f64) -> f64 {
+    (importance / 100.0).clamp(0.0, 1.0)
+}
+
+/// RRF 融合：score = Σ 1/(k+rank)（rank 从 0 计），两路贡献累进；
+/// 归一化后套 final = 0.70*rrf_norm + 0.10*recency + 0.20*importance，
+/// 按融合分降序返回（不截断，由调用方决定 top_k）。
+fn rrf_fuse(lexical: Vec<Memory>, semantic: Vec<Memory>) -> Vec<Memory> {
+    let mut acc: std::collections::HashMap<u64, (Memory, f64)> = std::collections::HashMap::new();
+    for (rank, mut memory) in lexical.into_iter().chain(semantic).enumerate() {
+        let contribution = 1.0 / (RRF_K + rank as f64);
+        match acc.get_mut(&memory.id) {
+            Some((_, score)) => *score += contribution,
+            None => {
+                memory.score = None;
+                acc.insert(memory.id, (memory, contribution));
+            }
+        }
+    }
+
+    let max_rrf = acc
+        .values()
+        .map(|(_, score)| *score)
+        .fold(0.0_f64, f64::max);
+    let now = chrono::Utc::now().timestamp() as f64;
+    let mut fused: Vec<Memory> = acc
+        .into_values()
+        .map(|(mut memory, rrf)| {
+            let rrf_norm = if max_rrf > 0.0 { rrf / max_rrf } else { 0.0 };
+            memory.score = Some(
+                0.70 * rrf_norm
+                    + 0.10 * recency_score(memory.created_at, now)
+                    + 0.20 * importance_score(memory.importance),
+            );
+            memory
+        })
+        .collect();
+    fused.sort_by(|left, right| {
+        right
+            .score
+            .unwrap_or(0.0)
+            .total_cmp(&left.score.unwrap_or(0.0))
+    });
+    fused
 }
 
 impl SdsWriter {
@@ -539,6 +682,8 @@ impl SdsWriter {
                 updated_at: chrono::Utc::now().timestamp() as f64,
             },
         );
+        // 文本已变，旧向量过期：移除旁车向量，待下次 sds embed 回填。
+        self.sync_vector_removal(&[id])?;
         self.commit()?;
         Ok(memory)
     }
@@ -573,6 +718,25 @@ impl SdsWriter {
         Ok(())
     }
 
+    /// 同步维护向量旁车：移除指定 id 的向量，任一命中才落盘一次。
+    /// 批量删除时传入全部 victim id，避免每条各 save 一次。
+    fn sync_vector_removal(&mut self, ids: &[u64]) -> anyhow::Result<()> {
+        let Some(vs) = self.index.vectors.as_mut() else {
+            return Ok(());
+        };
+        let mut dirty = false;
+        for &id in ids {
+            if vs.has(id) {
+                vs.remove(id);
+                dirty = true;
+            }
+        }
+        if dirty {
+            vs.save(&self.index.data_dir)?;
+        }
+        Ok(())
+    }
+
     pub fn delete(&mut self, id: u64) -> anyhow::Result<bool> {
         use tantivy::collector::Count;
 
@@ -583,6 +747,7 @@ impl SdsWriter {
         }
         self.writer.delete_query(Box::new(query))?;
         self.index.metadata.remove(id);
+        self.sync_vector_removal(&[id])?;
         self.commit()?;
         Ok(true)
     }
@@ -604,9 +769,11 @@ impl SdsWriter {
             return Ok(0);
         }
         self.writer.delete_query(query)?;
-        for id in victims {
-            self.index.metadata.remove(id);
+        for id in &victims {
+            self.index.metadata.remove(*id);
         }
+        // 批量删除：全部移除后统一 save 一次。
+        self.sync_vector_removal(&victims)?;
         self.commit()?;
         Ok(count as u64)
     }

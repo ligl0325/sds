@@ -48,6 +48,9 @@ enum Command {
         tag: Option<String>,
         #[arg(long)]
         source: Option<String>,
+        /// 检索模式: auto=混合语义(需配置embedding), lexical=纯词法
+        #[arg(long, value_parser = ["auto", "lexical"], default_value = "auto")]
+        mode: String,
     },
     List {
         #[arg(long, default_value_t = 10)]
@@ -361,6 +364,7 @@ fn main() -> anyhow::Result<()> {
             json,
             tag,
             source,
+            mode,
         } => {
             let index = SdsIndex::open_readonly(&sds_dir)?;
             cmd_search(
@@ -370,6 +374,7 @@ fn main() -> anyhow::Result<()> {
                 *json,
                 tag.as_deref(),
                 source.as_deref(),
+                mode,
             )
         }
         Command::List {
@@ -439,6 +444,20 @@ fn truncate(text: &str, max_chars: usize) -> String {
 }
 
 // ── 命令实现 ──
+
+/// 为单条查询文本生成向量；任何失败都视为 embedding 不可用。
+fn build_query_vector(cfg: EmbedConfig, query: &str) -> anyhow::Result<Vec<f32>> {
+    use sds::embedding::Embedder;
+
+    let embedder = HttpEmbedder::new(cfg)?;
+    let vectors = embedder.embed(&[query.to_string()])?;
+    vectors
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("embedding 服务返回空结果"))
+}
+
+const EMBED_FALLBACK_MSG: &str = "[sds] embedding 不可用，已降级词法检索";
 
 fn cmd_embed(
     writer: &mut SdsWriter,
@@ -543,11 +562,43 @@ fn cmd_search(
     json: bool,
     tag: Option<&str>,
     source: Option<&str>,
+    mode: &str,
 ) -> anyhow::Result<()> {
     if query.trim().is_empty() {
         return Err(anyhow::anyhow!("查询不能为空"));
     }
-    let results = index.search(query, top, tag, source)?;
+
+    // auto 模式：尝试为查询生成向量；任何一步失败都降级为纯词法。
+    let query_vector = if mode == "lexical" {
+        None
+    } else {
+        EmbedConfig::load().and_then(|cfg| match build_query_vector(cfg, query) {
+            Ok(vector) => Some(vector),
+            Err(err) => {
+                eprintln!("{EMBED_FALLBACK_MSG}: {err}");
+                None
+            }
+        })
+    };
+    // 查询向量维度必须与向量旁车一致，否则 search_with_vector 会报错；
+    // 维度不匹配同样视为 embedding 不可用，走纯词法而非退出。
+    let query_vector = query_vector.and_then(|vector| match index.vector_dim() {
+        Some(dim) if dim != vector.len() => {
+            eprintln!(
+                "{EMBED_FALLBACK_MSG}: 查询向量维度 {} 与向量库维度 {} 不符",
+                vector.len(),
+                dim
+            );
+            None
+        }
+        _ => Some(vector),
+    });
+
+    let results = if let Some(qv) = query_vector.as_deref() {
+        index.search_with_vector(query, top, tag, source, Some(qv))?
+    } else {
+        index.search(query, top, tag, source)?
+    };
     if json {
         println!("{}", serde_json::to_string_pretty(&results)?);
     } else if results.is_empty() {
