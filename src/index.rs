@@ -541,13 +541,17 @@ fn importance_score(importance: f64) -> f64 {
 /// 按融合分降序返回（不截断，由调用方决定 top_k）。
 fn rrf_fuse(lexical: Vec<Memory>, semantic: Vec<Memory>) -> Vec<Memory> {
     let mut acc: std::collections::HashMap<u64, (Memory, f64)> = std::collections::HashMap::new();
-    for (rank, mut memory) in lexical.into_iter().chain(semantic).enumerate() {
-        let contribution = 1.0 / (RRF_K + rank as f64);
-        match acc.get_mut(&memory.id) {
-            Some((_, score)) => *score += contribution,
-            None => {
-                memory.score = None;
-                acc.insert(memory.id, (memory, contribution));
+    // 两路各自从 rank 0 编号：跨路连续编号会让后一路的排名被
+    // 前一路的结果数整体压低，架空混合检索。
+    for route in [lexical, semantic] {
+        for (rank, mut memory) in route.into_iter().enumerate() {
+            let contribution = 1.0 / (RRF_K + rank as f64);
+            match acc.get_mut(&memory.id) {
+                Some((_, score)) => *score += contribution,
+                None => {
+                    memory.score = None;
+                    acc.insert(memory.id, (memory, contribution));
+                }
             }
         }
     }

@@ -104,6 +104,53 @@ fn lexical_strong_signal_survives_reranking() {
     );
 }
 
+/// 词法有命中时，语义最近的记录仍应能登顶。
+///
+/// 暴露 rrf_fuse 跨路连续编号的 bug：修复前两路共享 enumerate，
+/// 语义路的 rank 从词法结果数起算，导致纯语义命中被系统性压制——
+/// 本例中 A 只靠语义召回（rank 被错编为 1），词法命中 B 排第 1。
+#[test]
+fn semantic_nearest_can_top_when_lexical_has_hits() {
+    let dir = TempDir::new().unwrap();
+    // B 先写入：词法搜“项目会议”命中它；不给它向量（尚未回填）。
+    // A 后写入且重要度略高（+2 → 融合分 +0.004），
+    // 用于修复后在两路 RRF 并列时确定性地打破平局；
+    // 该差距（0.004）远小于 bug 造成的分差（约 0.0075），不影响 RED。
+    let (id_b, id_a) = {
+        let mut writer = SdsWriter::open(dir.path()).unwrap();
+        let b = writer.store("项目会议纪要归档", "cli", "工作").unwrap();
+        let a = writer
+            .store_with_options("几点睡觉 作息时间", "cli", "作息", "fact", 52.0, false)
+            .unwrap();
+        (b.id, a.id)
+    };
+    // 只有 A 有向量，且与查询向量完全同向
+    seed_vectors(&dir, &[(id_a, [1.0, 0.0, 0.0, 0.0])]);
+    let index = SdsIndex::open_readonly(dir.path()).unwrap();
+
+    // 前提校验：词法命中 B、不命中 A；语义最近的是 A。
+    let lexical = index.search("项目会议", 10, None, None).unwrap();
+    assert!(
+        lexical.iter().any(|m| m.id == id_b),
+        "词法应命中 B（否则测试前提不成立）: {lexical:?}"
+    );
+    assert!(
+        !lexical.iter().any(|m| m.id == id_a),
+        "词法不应命中 A（否则测试前提不成立）: {lexical:?}"
+    );
+
+    let q = [1.0f32, 0.0, 0.0, 0.0];
+    let hybrid = index
+        .search_with_vector("项目会议", 10, None, None, Some(&q))
+        .unwrap();
+    assert_eq!(
+        hybrid.first().map(|m| m.id),
+        Some(id_a),
+        "词法非空时语义最近的 A 应排第 1，实际: {:?}",
+        hybrid.iter().map(|m| (m.id, m.score)).collect::<Vec<_>>()
+    );
+}
+
 /// 回归保护：无 vectors.bin 时，带不带查询向量结果都与旧版词法一致。
 #[test]
 fn without_vector_store_behaves_like_pure_lexical() {

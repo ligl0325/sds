@@ -569,10 +569,20 @@ fn cmd_search(
     }
 
     // auto 模式：尝试为查询生成向量；任何一步失败都降级为纯词法。
-    let query_vector = if mode == "lexical" {
+    // 索引里没有向量时直接跳过，避免白打一次 embedding HTTP 请求（lazy）。
+    let query_vector = if mode == "lexical" || !index.has_vectors() {
         None
     } else {
-        EmbedConfig::load().and_then(|cfg| match build_query_vector(cfg, query) {
+        // 已回填向量却没配 embedding 时给一行降级提示；
+        // 无向量的纯词法安装保持静默。
+        let config = match EmbedConfig::load() {
+            Some(config) => Some(config),
+            None => {
+                eprintln!("[sds] 已回填向量但未配置 embedding，本次为词法检索");
+                None
+            }
+        };
+        config.and_then(|cfg| match build_query_vector(cfg, query) {
             Ok(vector) => Some(vector),
             Err(err) => {
                 eprintln!("{EMBED_FALLBACK_MSG}: {err}");
