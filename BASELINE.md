@@ -5,10 +5,10 @@
 | 项目 | 值 |
 |---|---|
 | 部署二进制 | `/home/lgl/.local/bin/sds` |
-| 源码基线 | `master` 独立根提交 |
+| 源码基线 | `v0.3.0` (a9d913d feat: add P0 retrieval quality layer) |
 | 二进制版本 | `sds 0.3.0` |
-| SHA-256 | `5f0fdac618eaa0a84277d1c8704bafb557dd6213bee7085d06b007b7b0eef377` |
-| 文件大小 | `6959672` bytes |
+| SHA-256 | `b022db0069522522a1cd9b44c15767f737162c172cb6426f2baaa3350e31a6fa` |
+| 文件大小 | `6862928` bytes |
 | Rust工具链 | `1.96.0` |
 
 ## 可复现验证
