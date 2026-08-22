@@ -1,3 +1,4 @@
+pub mod backfill;
 pub mod embedding;
 pub mod index;
 mod metadata;

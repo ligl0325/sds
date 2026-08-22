@@ -176,6 +176,17 @@ impl VectorStore {
         Ok(scored)
     }
 
+    /// 清空全部向量（保留 dim），用于 `--force` 重灌。
+    pub fn clear(&mut self) {
+        self.ids.clear();
+        self.data.clear();
+    }
+
+    /// 向量维度
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
     /// 移除一个向量（不存在则无操作），保持 ids/data 对齐。
     pub fn remove(&mut self, id: u64) {
         if let Some(pos) = self.ids.iter().position(|&x| x == id) {

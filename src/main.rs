@@ -1,4 +1,7 @@
+use sds::backfill::backfill;
+use sds::embedding::{EmbedConfig, HttpEmbedder};
 use sds::index::{SdsIndex, SdsWriter};
+use sds::vector_store::VectorStore;
 use std::path::PathBuf;
 
 /// 闪搜 SDS — Smart Data Search: 轻量中文记忆 CLI 工具
@@ -25,6 +28,15 @@ enum Command {
         dedupe: bool,
         #[arg(long)]
         upsert_id: Option<u64>,
+    },
+    /// 回填记忆向量到旁车存储（支持断点续传）
+    Embed {
+        /// 每批发送给 embedding 服务的文本条数
+        #[arg(long, default_value_t = 64)]
+        batch_size: usize,
+        /// 清空已有向量后全部重灌
+        #[arg(long)]
+        force: bool,
     },
     Search {
         query: String,
@@ -339,6 +351,10 @@ fn main() -> anyhow::Result<()> {
                 },
             )
         }
+        Command::Embed { batch_size, force } => {
+            let mut writer = SdsWriter::open(&sds_dir)?;
+            cmd_embed(&mut writer, &sds_dir, *batch_size, *force)
+        }
         Command::Search {
             query,
             top,
@@ -423,6 +439,60 @@ fn truncate(text: &str, max_chars: usize) -> String {
 }
 
 // ── 命令实现 ──
+
+fn cmd_embed(
+    writer: &mut SdsWriter,
+    data_dir: &std::path::Path,
+    batch_size: usize,
+    force: bool,
+) -> anyhow::Result<()> {
+    let Some(cfg) = EmbedConfig::load() else {
+        anyhow::bail!(
+            "未配置 embedding 端点。请设置 SDS_EMBED_URL/SDS_EMBED_MODEL/SDS_EMBED_DIM 或创建 ~/.sds/embed.json"
+        );
+    };
+
+    let memories: Vec<(u64, String)> = writer.all()?.into_iter().map(|m| (m.id, m.text)).collect();
+
+    let mut vs = match VectorStore::open(data_dir)? {
+        Some(vs) => {
+            if vs.dim() != cfg.dim {
+                if !force && vs.stats().0 > 0 {
+                    anyhow::bail!(
+                        "现有向量维度 {} 与配置维度 {} 不一致。如需按新维度重灌，请使用 --force（将清空全部已有向量）",
+                        vs.dim(),
+                        cfg.dim
+                    );
+                }
+                // 维度不符：无论 force 与否都重建为配置维度（空库无损失）
+                VectorStore::new(cfg.dim)
+            } else {
+                vs
+            }
+        }
+        None => VectorStore::new(cfg.dim),
+    };
+
+    let embedder = HttpEmbedder::new(cfg)?;
+    let stats = backfill(&mut vs, &memories, &embedder, batch_size, force)?;
+    vs.save(data_dir)?;
+
+    println!(
+        "完成: {} 条向量, 跳过 {} ({} 批失败)",
+        stats.embedded,
+        stats.skipped,
+        stats.failed_batches.len()
+    );
+    for batch in &stats.failed_batches {
+        println!(
+            "失败批次: id {}..{}（共 {} 条）",
+            batch.first().unwrap_or(&0),
+            batch.last().unwrap_or(&0),
+            batch.len()
+        );
+    }
+    Ok(())
+}
 
 struct StoreOptions<'a> {
     memory_type: &'a str,
