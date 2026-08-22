@@ -118,7 +118,7 @@ fn read_schema_version(data_dir: &Path) -> anyhow::Result<u32> {
     Ok(version)
 }
 
-fn atomic_write(path: &Path, content: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> anyhow::Result<()> {
     let temporary_path = path.with_extension("tmp");
     {
         let mut temporary = OpenOptions::new()
