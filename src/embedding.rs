@@ -30,19 +30,27 @@ struct EmbedConfigFile {
 
 impl EmbedConfig {
     /// 加载配置：环境变量优先，其次 `~/.sds/embed.json`；无有效配置返回 None。
+    ///
+    /// 只要设置了任一 `SDS_EMBED_*` 环境变量就不再回落到文件配置：
+    /// 组合不完整或无效时打印一行警告并返回 `None`，
+    /// 仅在完全没有 `SDS_EMBED_*` 变量时才读取 `embed.json`。
     pub fn load() -> Option<Self> {
         // 1) 环境变量
-        if let (Some(url), Some(model)) =
-            (std::env::var(ENV_URL).ok(), std::env::var(ENV_MODEL).ok())
-        {
-            if let Ok(dim) = std::env::var(ENV_DIM)
-                .ok()
-                .unwrap_or_default()
-                .parse::<usize>()
-            {
-                return Self::validate(url, model, dim);
+        let env_url = std::env::var(ENV_URL).ok();
+        let env_model = std::env::var(ENV_MODEL).ok();
+        let env_dim = std::env::var(ENV_DIM).ok();
+        if env_url.is_some() || env_model.is_some() || env_dim.is_some() {
+            let cfg = match (env_url, env_model, env_dim) {
+                (Some(url), Some(model), Some(raw)) => raw
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|dim| Self::validate(url, model, dim)),
+                _ => None,
+            };
+            if cfg.is_none() {
+                eprintln!("[sds] 环境变量 embedding 配置不完整，已忽略");
             }
-            // 环境变量存在但 dim 无效 → 继续尝试文件配置
+            return cfg;
         }
 
         // 2) ~/.sds/embed.json
@@ -86,19 +94,19 @@ struct EmbedResponse {
 
 #[derive(Debug, Deserialize)]
 struct EmbedData {
-    #[allow(dead_code)]
-    index: usize,
+    /// OpenAI 兼容接口应返回该项在输入中的下标；缺失时退化为按序。
+    index: Option<usize>,
     embedding: Vec<f32>,
 }
 
 impl HttpEmbedder {
-    pub fn new(cfg: EmbedConfig) -> Self {
+    pub fn new(cfg: EmbedConfig) -> anyhow::Result<Self> {
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(3))
             .timeout(std::time::Duration::from_secs(30))
             .build()
-            .expect("构建 reqwest blocking client 不应失败");
-        Self { cfg, client }
+            .context("构建 reqwest HTTP client 失败（请检查 TLS 后端或代理设置，如 HTTPS_PROXY/SSL_CERT_FILE）")?;
+        Ok(Self { cfg, client })
     }
 }
 
@@ -137,8 +145,31 @@ impl Embedder for HttpEmbedder {
                     self.cfg.url
                 );
             }
+            if d.embedding.iter().any(|v| !v.is_finite()) {
+                bail!(
+                    "embedding 含非有限值（NaN/inf）: model={}, url={}",
+                    self.cfg.model,
+                    self.cfg.url
+                );
+            }
         }
-        Ok(resp.data.into_iter().map(|d| d.embedding).collect())
+
+        // 按 data[i].index 重排；任一 index 缺失或越界则退化为按序
+        if resp
+            .data
+            .iter()
+            .all(|d| matches!(d.index, Some(i) if i < resp.data.len()))
+        {
+            let mut ordered: Vec<Vec<f32>> = Vec::with_capacity(resp.data.len());
+            ordered.resize(resp.data.len(), Vec::new());
+            for d in resp.data {
+                let slot = &mut ordered[d.index.expect("上方已检查为 Some")];
+                *slot = d.embedding;
+            }
+            Ok(ordered)
+        } else {
+            Ok(resp.data.into_iter().map(|d| d.embedding).collect())
+        }
     }
 }
 
@@ -174,7 +205,9 @@ mod tests {
         }
 
         unsafe fn set(key: &str, val: &str) {
-            std::env::set_var(key, val);
+            // SAFETY: 测试持有 ENV_LOCK 串行化，且 EnvGuard Drop 时清理，
+            // 无其他线程并发读写这些变量。
+            unsafe { std::env::set_var(key, val) };
         }
     }
 
@@ -191,7 +224,7 @@ mod tests {
 
     #[test]
     fn env_vars_take_priority_over_file() {
-        let g = EnvGuard::acquire();
+        let _g = EnvGuard::acquire();
         unsafe {
             EnvGuard::set(T_URL, "http://env.example.com/v1/embeddings");
             EnvGuard::set(T_MODEL, "bge-m3");
@@ -205,7 +238,7 @@ mod tests {
 
     #[test]
     fn invalid_dim_is_none() {
-        let g = EnvGuard::acquire();
+        let _g = EnvGuard::acquire();
         // dim 非数字
         unsafe {
             EnvGuard::set(T_URL, "http://x.invalid");
@@ -220,7 +253,7 @@ mod tests {
 
     #[test]
     fn no_config_returns_none() {
-        let g = EnvGuard::acquire();
+        let _g = EnvGuard::acquire();
         // 指向一个不存在 embed.json 的 HOME，且无环境变量
         let tmp = tempfile::tempdir().expect("创建临时目录");
         unsafe { std::env::set_var("HOME", tmp.path()) };
@@ -233,7 +266,7 @@ mod tests {
     #[test]
     fn http_embedder_dimension_mismatch_bails() {
         // 本地起一个假 embeddings 服务，返回错误维度
-        use std::io::{BufRead, BufReader, Read, Write};
+        use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
@@ -261,12 +294,118 @@ mod tests {
             model: "test-model".into(),
             dim: 4,
         };
-        let emb = HttpEmbedder::new(cfg);
+        let emb = HttpEmbedder::new(cfg).expect("构建 embedder 不应失败");
         let err = emb
             .embed(&["你好".to_string()])
-            .err()
-            .expect("维度不符应报错");
+            .expect_err("维度不符应报错");
         assert!(err.to_string().contains("维度"), "错误应提及维度: {err}");
+        server.join().unwrap();
+    }
+
+    /// 起一个假 embeddings 服务，body 为指定 JSON。
+    fn spawn_fake_server(body: String) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while let Ok(n) = reader.read_line(&mut line) {
+                if n == 0 || line.trim().is_empty() {
+                    break;
+                }
+                line.clear();
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+        (addr, server)
+    }
+
+    fn test_embedder(addr: std::net::SocketAddr, dim: usize) -> HttpEmbedder {
+        HttpEmbedder::new(EmbedConfig {
+            url: format!("http://{addr}/v1/embeddings"),
+            model: "test-model".into(),
+            dim,
+        })
+        .expect("构建 embedder 不应失败")
+    }
+
+    #[test]
+    fn partial_env_config_returns_none_and_does_not_fall_back() {
+        let _g = EnvGuard::acquire();
+        // HOME 指向一个带有效 embed.json 的目录，用于验证不回落
+        let tmp = tempfile::tempdir().expect("创建临时目录");
+        std::fs::write(
+            tmp.path().join("embed.json"),
+            r#"{"url":"http://file.example/v1","model":"file-model","dim":8}"#,
+        )
+        .unwrap();
+        unsafe { std::env::set_var("HOME", tmp.path()) };
+
+        // 只配 URL（缺 MODEL 和 DIM）→ None，且不回落到文件配置
+        unsafe { EnvGuard::set(T_URL, "http://env.example.com/v1/embeddings") };
+        assert!(
+            EmbedConfig::load().is_none(),
+            "部分环境配置应返回 None 且不回落到 embed.json"
+        );
+
+        // 三项齐全但 dim 非法 → 同样 None 且不回落
+        unsafe {
+            EnvGuard::set(T_MODEL, "bge-m3");
+            EnvGuard::set(T_DIM, "abc");
+        }
+        assert!(EmbedConfig::load().is_none(), "dim 非法应返回 None");
+    }
+
+    #[test]
+    fn embeddings_are_reordered_by_index() {
+        let (addr, server) = spawn_fake_server(
+            // 服务端乱序返回：index=1 的在前
+            r#"{"data":[{"index":1,"embedding":[0.0,1.0,0.0,0.0]},{"index":0,"embedding":[1.0,0.0,0.0,0.0]}]}"#.to_string(),
+        );
+        let emb = test_embedder(addr, 4);
+        let out = emb
+            .embed(&["a".to_string(), "b".to_string()])
+            .expect("应成功");
+        assert_eq!(out[0], vec![1.0, 0.0, 0.0, 0.0], "index=0 的向量应排第一");
+        assert_eq!(out[1], vec![0.0, 1.0, 0.0, 0.0]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn missing_index_falls_back_to_response_order() {
+        let (addr, server) = spawn_fake_server(
+            r#"{"data":[{"embedding":[1.0,0.0,0.0,0.0]},{"embedding":[0.0,1.0,0.0,0.0]}]}"#
+                .to_string(),
+        );
+        let emb = test_embedder(addr, 4);
+        let out = emb
+            .embed(&["a".to_string(), "b".to_string()])
+            .expect("应成功");
+        assert_eq!(out[0], vec![1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(out[1], vec![0.0, 1.0, 0.0, 0.0]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn non_finite_embedding_bails() {
+        let (addr, server) = spawn_fake_server(
+            // serde_json 不支持 NaN/inf 字面量，用极大数溢出为 inf
+            r#"{"data":[{"index":0,"embedding":[1e70,0.0,0.0,0.0]}]}"#.to_string(),
+        );
+        let emb = test_embedder(addr, 4);
+        let err = emb.embed(&["a".to_string()]).expect_err("NaN/inf 应报错");
+        assert!(
+            err.to_string().contains("非有限"),
+            "错误应提及非有限值: {err}"
+        );
         server.join().unwrap();
     }
 }
