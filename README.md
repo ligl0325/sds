@@ -157,6 +157,39 @@ sds migrate /path/to/memory.db
 
 兼容包含 `memories(id, text, source, created_at)` 表的 SQLite 数据库。导入过程保留来源字段，并根据来源生成基础标签。
 
+## 混合语义检索
+
+在词法检索（BM25）之外，SDS 支持可选的向量语义检索：词法 top-50 与向量 top-50 经 RRF 融合后统一重排。向量保存在旁车文件 `~/.sds/vectors.bin`，旧索引无需迁移。
+
+**1. 配置 embedding 服务**（OpenAI 兼容接口），写入 `~/.sds/embed.json`：
+
+```json
+{
+  "url": "http://localhost:11434/v1/embeddings",
+  "model": "bge-m3",
+  "dim": 1024,
+  "max_tokens": 480
+}
+```
+
+也可用环境变量 `SDS_EMBED_URL` / `SDS_EMBED_MODEL` / `SDS_EMBED_DIM` 覆盖（设置了任一环境变量即不读取文件配置）。
+
+**2. 回填已有记忆的向量**（支持断点续传）：
+
+```bash
+sds embed                # 增量回填未向量化记忆
+sds embed --force        # 清空后全部重灌
+```
+
+**3. 检索**：
+
+```bash
+sds search "睡眠建议" --mode auto      # 默认；有向量+配置时走混合检索
+sds search "睡眠建议" --mode lexical   # 强制纯词法
+```
+
+降级说明：embedding 服务不可用或未配置时自动退回纯词法检索并提示，不影响正常使用。
+
 ## 并发模型
 
 | 模式 | 句柄 | 命令 | 锁策略 |
@@ -187,6 +220,8 @@ sds migrate /path/to/memory.db
 ├── metadata.json    # memory_type/importance/text_hash元数据
 ├── schema_version   # Schema版本
 ├── sds.lock         # 文件锁
+├── vectors.bin      # 向量旁车（混合语义检索，可选）
+├── vectors.idx      # 向量 ID 映射（与 vectors.bin 配对）
 └── tantivy_index/   # 全文索引
 ```
 
