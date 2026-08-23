@@ -4,6 +4,9 @@
 //! 1. 环境变量 `SDS_EMBED_URL` / `SDS_EMBED_MODEL` / `SDS_EMBED_DIM`
 //! 2. `~/.sds/embed.json`，格式 `{"url":..., "model":..., "dim":512}`
 //!
+//! 另有可选的 `max_tokens`（env `SDS_EMBED_MAX_TOKENS` 或 json 同名字段），
+//! 缺省 480：embed 前对超长输入做近似截断，避免超出小上下文模型上限。
+//!
 //! 两者皆缺、或 dim 解析失败/为 0 时返回 `None`（视为未配置语义检索）。
 
 use anyhow::{Context, bail};
@@ -14,6 +17,46 @@ use crate::index::SdsIndex;
 const ENV_URL: &str = "SDS_EMBED_URL";
 const ENV_MODEL: &str = "SDS_EMBED_MODEL";
 const ENV_DIM: &str = "SDS_EMBED_DIM";
+const ENV_MAX_TOKENS: &str = "SDS_EMBED_MAX_TOKENS";
+
+/// 默认截断上限：给特殊 token 留余量（bge 训练上下文 512）。
+const DEFAULT_MAX_TOKENS: usize = 480;
+
+/// 按 bge 分词近似估算单个字符的 token 数。
+/// CJK 全角字符按 1 token，其余按 0.25（≈4 字符/token）。
+fn char_token_weight(c: char) -> f64 {
+    const CJK_RANGES: [(std::ops::RangeInclusive<char>, f64); 5] = [
+        ('\u{3000}'..='\u{303F}', 1.0), // CJK 符号与标点
+        ('\u{3400}'..='\u{4DBF}', 1.0), // CJK 扩展 A
+        ('\u{4E00}'..='\u{9FFF}', 1.0), // CJK 统一表意文字
+        ('\u{F900}'..='\u{FAFF}', 1.0), // CJK 兼容表意文字
+        ('\u{FF00}'..='\u{FFEF}', 1.0), // 全角形式
+    ];
+    for (range, weight) in CJK_RANGES {
+        if range.contains(&c) {
+            return weight;
+        }
+    }
+    0.25
+}
+
+/// 按 bge 分词近似估算并截断到 `max_tokens`。
+///
+/// 无 tokenizer 时用保守字符数近似：中文 1 字≈1 token，
+/// ASCII 平均 4 字符≈1 token。返回截断后的文本；若未超限原样返回。
+pub fn truncate_for_embedding(text: &str, max_tokens: usize) -> String {
+    let mut used = 0.0f64;
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        used += char_token_weight(c);
+        if used > max_tokens as f64 {
+            out.push('…');
+            return out;
+        }
+        out.push(c);
+    }
+    out
+}
 
 /// Embedding 服务配置。
 #[derive(Debug, Clone)]
@@ -21,6 +64,8 @@ pub struct EmbedConfig {
     pub url: String,
     pub model: String,
     pub dim: usize,
+    /// 发送前对单条输入的近似 token 截断上限（安全阀，非强校验）。
+    pub max_tokens: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -28,6 +73,9 @@ struct EmbedConfigFile {
     url: String,
     model: String,
     dim: usize,
+    /// 旧版 embed.json 可能没有该字段，缺省走 DEFAULT_MAX_TOKENS。
+    #[serde(default)]
+    max_tokens: usize,
 }
 
 impl EmbedConfig {
@@ -37,7 +85,7 @@ impl EmbedConfig {
     /// 组合不完整或无效时打印一行警告并返回 `None`，
     /// 仅在完全没有 `SDS_EMBED_*` 变量时才读取 `embed.json`。
     pub fn load() -> Option<Self> {
-        // 1) 环境变量
+        // 1) 环境变量（max_tokens 是可选安全阀，不参与完整性判断）
         let env_url = std::env::var(ENV_URL).ok();
         let env_model = std::env::var(ENV_MODEL).ok();
         let env_dim = std::env::var(ENV_DIM).ok();
@@ -51,8 +99,9 @@ impl EmbedConfig {
             };
             if cfg.is_none() {
                 eprintln!("[sds] 环境变量 embedding 配置不完整，已忽略");
+                return None;
             }
-            return cfg;
+            return Some(Self::with_env_max_tokens(cfg.expect("上方已检查为 Some")));
         }
 
         // 2) ~/.sds/embed.json
@@ -61,14 +110,39 @@ impl EmbedConfig {
         let raw = std::fs::read_to_string(path).ok()?;
         let file: EmbedConfigFile = serde_json::from_str(&raw).ok()?;
         Self::validate(file.url, file.model, file.dim)
+            .map(Self::with_env_max_tokens)
+            .map(|cfg| Self::with_file_max_tokens(cfg, file.max_tokens))
     }
 
-    /// 校验并构造配置；dim 为 0 视为无效。
+    /// 叠加环境变量 `SDS_EMBED_MAX_TOKENS`：解析失败或为 0 时回落默认值。
+    fn with_env_max_tokens(mut cfg: Self) -> Self {
+        cfg.max_tokens = std::env::var(ENV_MAX_TOKENS)
+            .ok()
+            .and_then(|raw| raw.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_TOKENS);
+        cfg
+    }
+
+    /// 叠加 embed.json 的 `max_tokens`：缺失或为 0 时回落默认值。
+    fn with_file_max_tokens(mut cfg: Self, max_tokens: usize) -> Self {
+        if cfg.max_tokens == DEFAULT_MAX_TOKENS && max_tokens > 0 {
+            cfg.max_tokens = max_tokens;
+        }
+        cfg
+    }
+
+    /// 校验并构造配置；dim 为 0 视为无效。max_tokens 非法时回落默认值。
     fn validate(url: String, model: String, dim: usize) -> Option<Self> {
         if dim == 0 || url.is_empty() || model.is_empty() {
             return None;
         }
-        Some(Self { url, model, dim })
+        Some(Self {
+            url,
+            model,
+            dim,
+            max_tokens: DEFAULT_MAX_TOKENS,
+        })
     }
 }
 
@@ -114,9 +188,14 @@ impl HttpEmbedder {
 
 impl Embedder for HttpEmbedder {
     fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        // 发送前按 max_tokens 截断超长输入（小上下文模型的安全阀）
+        let input: Vec<String> = texts
+            .iter()
+            .map(|t| truncate_for_embedding(t, self.cfg.max_tokens))
+            .collect();
         let body = EmbedRequest {
             model: &self.cfg.model,
-            input: texts,
+            input: &input,
         };
         let resp: EmbedResponse = self
             .client
@@ -309,6 +388,7 @@ mod tests {
     const T_URL: &str = "SDS_EMBED_URL";
     const T_MODEL: &str = "SDS_EMBED_MODEL";
     const T_DIM: &str = "SDS_EMBED_DIM";
+    const T_MAX_TOKENS: &str = "SDS_EMBED_MAX_TOKENS";
 
     /// 持有期间独占环境变量；Drop 时清理 SDS_EMBED_* 并恢复 HOME。
     struct EnvGuard {
@@ -320,7 +400,7 @@ mod tests {
         fn acquire() -> Self {
             let lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
             let orig_home = std::env::var("HOME").ok();
-            for k in [T_URL, T_MODEL, T_DIM] {
+            for k in [T_URL, T_MODEL, T_DIM, T_MAX_TOKENS] {
                 unsafe { std::env::remove_var(k) };
             }
             Self {
@@ -338,7 +418,7 @@ mod tests {
 
     impl Drop for EnvGuard {
         fn drop(&mut self) {
-            for k in [T_URL, T_MODEL, T_DIM] {
+            for k in [T_URL, T_MODEL, T_DIM, T_MAX_TOKENS] {
                 unsafe { std::env::remove_var(k) };
             }
             if let Some(home) = &self.orig_home {
@@ -418,6 +498,7 @@ mod tests {
             url: format!("http://127.0.0.1:{port}/v1/embeddings"),
             model: "test-model".into(),
             dim: 4,
+            max_tokens: 480,
         };
         let emb = HttpEmbedder::new(cfg).expect("构建 embedder 不应失败");
         let err = emb
@@ -458,6 +539,7 @@ mod tests {
             url: format!("http://{addr}/v1/embeddings"),
             model: "test-model".into(),
             dim,
+            max_tokens: 480,
         })
         .expect("构建 embedder 不应失败")
     }
@@ -705,5 +787,170 @@ mod tests {
         assert!(plan.vector.is_none(), "lexical 模式不应生成查询向量");
         assert!(plan.notice.is_none());
         assert_eq!(plan.route(), "lexical");
+    }
+
+    // ── truncate_for_embedding ──
+
+    #[test]
+    fn cjk_overlong_is_truncated_at_limit_with_ellipsis() {
+        let text = "记".repeat(1000); // 1000 token
+        let out = truncate_for_embedding(&text, 480);
+        assert!(
+            out.ends_with('…'),
+            "截断后应以 … 结尾: ...{}",
+            &out[out.len() - 10..]
+        );
+        assert_eq!(out.chars().count(), 481, "480 个中文字符 + 省略号");
+    }
+
+    #[test]
+    fn ascii_overlong_truncates_near_4_chars_per_token() {
+        let text = "a".repeat(5000); // ≈1250 token
+        let out = truncate_for_embedding(&text, 480);
+        // 480 token × 4 字符/token = 1920 字符 + 省略号
+        assert_eq!(out.chars().count(), 1921, "ASCII 截断点应在 1920 字符附近");
+        assert!(out.ends_with('…'));
+    }
+
+    #[test]
+    fn mixed_cjk_ascii_truncates_by_weighted_sum() {
+        // 每组 "汉字abcd" = 1 + 4×0.25 = 2 token，共 400 组 = 800 token
+        let group = "汉a";
+        let text = group.repeat(400); // 每 2 字符 = 1.25 token
+        let out = truncate_for_embedding(&text, 480);
+        assert!(out.ends_with('…'));
+        assert!(
+            out.chars().count() < text.chars().count(),
+            "混合文本超限应被截断"
+        );
+        // 手工核对：前 n 组累计 1.25n token ≤ 480 → n ≤ 384，输出 = 768 字符 + …
+        assert_eq!(out.chars().count(), 769);
+    }
+
+    #[test]
+    fn under_limit_text_returns_unchanged() {
+        let zh = "短文本测试".to_string();
+        assert_eq!(truncate_for_embedding(&zh, 480), zh);
+        let en = "hello embedding world".to_string();
+        assert_eq!(truncate_for_embedding(&en, 480), en);
+        // 恰好等于上限也不截断
+        let exact = "字".repeat(480);
+        assert_eq!(truncate_for_embedding(&exact, 480), exact);
+    }
+
+    #[test]
+    fn embedder_truncates_before_sending() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        // 假服务器回显收到的 input 长度信息到错误里不可行，
+        // 改为校验：请求体中的 input 应已被截断（用固定响应即可，
+        // 这里通过捕获请求体断言）。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            // 先读完整个头部，再按 Content-Length 精确读 body
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = line
+                    .to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(str::trim)
+                {
+                    content_length = v.parse().unwrap_or(0);
+                }
+            }
+            let mut buf = vec![0u8; content_length];
+            reader.read_exact(&mut buf).unwrap();
+            let body = String::from_utf8_lossy(&buf).into_owned();
+            let resp_body = r#"{"data":[{"index":0,"embedding":[1.0,0.0,0.0,0.0]}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            body
+        });
+
+        let emb = HttpEmbedder::new(EmbedConfig {
+            url: format!("http://{addr}/v1/embeddings"),
+            model: "test-model".into(),
+            dim: 4,
+            max_tokens: 16,
+        })
+        .expect("构建 embedder 不应失败");
+
+        let long_text = "记".repeat(1000);
+        emb.embed(&[long_text]).expect("应成功");
+        let received = server.join().unwrap();
+        // 16 token → 16 个中文字符；转义后 JSON 里应恰好出现 16 个 记
+        assert_eq!(
+            received.matches('\u{8bb0}').count(),
+            16,
+            "发送前应截断到 max_tokens 对应的字符数"
+        );
+    }
+
+    // ── EmbedConfig max_tokens 加载 ──
+
+    #[test]
+    fn max_tokens_defaults_to_480_and_env_overrides() {
+        let _g = EnvGuard::acquire();
+        unsafe {
+            EnvGuard::set(T_URL, "http://env.example.com/v1/embeddings");
+            EnvGuard::set(T_MODEL, "bge-small-zh-v1.5");
+            EnvGuard::set(T_DIM, "512");
+        }
+        // 未设置 SDS_EMBED_MAX_TOKENS → 默认 480
+        let cfg = EmbedConfig::load().expect("环境变量齐全时应加载成功");
+        assert_eq!(cfg.max_tokens, 480, "缺省应为 480");
+
+        // 合法 env 覆盖
+        unsafe { EnvGuard::set(T_MAX_TOKENS, "256") };
+        let cfg = EmbedConfig::load().expect("环境变量齐全时应加载成功");
+        assert_eq!(cfg.max_tokens, 256);
+
+        // 非法值回落默认 480（安全阀，不做强校验）
+        unsafe { EnvGuard::set(T_MAX_TOKENS, "not-a-number") };
+        let cfg = EmbedConfig::load().expect("max_tokens 非法不应导致整体失效");
+        assert_eq!(cfg.max_tokens, 480, "非法 max_tokens 应回落 480");
+        unsafe { EnvGuard::set(T_MAX_TOKENS, "0") };
+        let cfg = EmbedConfig::load().expect("max_tokens=0 不应导致整体失效");
+        assert_eq!(cfg.max_tokens, 480, "max_tokens=0 应回落 480");
+    }
+
+    #[test]
+    fn file_max_tokens_loaded_when_valid() {
+        let _g = EnvGuard::acquire();
+        let tmp = tempfile::tempdir().expect("创建临时目录");
+        let sds_dir = tmp.path().join(".sds");
+        std::fs::create_dir_all(&sds_dir).expect("创建 .sds 目录不应失败");
+        std::fs::write(
+            sds_dir.join("embed.json"),
+            r#"{"url":"http://file.example/v1","model":"file-model","dim":8,"max_tokens":300}"#,
+        )
+        .unwrap();
+        unsafe { std::env::set_var("HOME", tmp.path()) };
+        let cfg = EmbedConfig::load().expect("文件配置有效应加载成功");
+        assert_eq!(cfg.max_tokens, 300);
+
+        // 无 max_tokens 字段的旧版 embed.json 兼容
+        let tmp2 = tempfile::tempdir().expect("创建临时目录");
+        let sds_dir2 = tmp2.path().join(".sds");
+        std::fs::create_dir_all(&sds_dir2).expect("创建 .sds 目录不应失败");
+        std::fs::write(
+            sds_dir2.join("embed.json"),
+            r#"{"url":"http://file.example/v1","model":"file-model","dim":8}"#,
+        )
+        .unwrap();
+        unsafe { std::env::set_var("HOME", tmp2.path()) };
+        let cfg = EmbedConfig::load().expect("旧版配置应兼容");
+        assert_eq!(cfg.max_tokens, 480, "旧版无字段时默认 480");
     }
 }
