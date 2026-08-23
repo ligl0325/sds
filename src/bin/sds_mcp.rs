@@ -32,7 +32,8 @@ use sds::index::{SdsIndex, SdsWriter};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "sds-mcp";
-const SERVER_VERSION: &str = "0.4.0";
+/// 与 Cargo.toml 的 package.version 保持一致，避免两处版本号漂移。
+const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // ── JSON-RPC 2.0 消息结构 ──
 
