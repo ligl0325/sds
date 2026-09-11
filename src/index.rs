@@ -21,6 +21,8 @@ const CURRENT_SCHEMA_VERSION: u32 = 1;
 const WRITER_MEMORY_BUDGET: usize = 50_000_000;
 const COMPACT_MERGE_BATCH_SIZE: usize = 64;
 const AUTO_COMPACT_SEGMENT_THRESHOLD: usize = 32;
+/// 单次布尔删除查询的最大子句数（tantivy 默认上限 1024，留足余量）。
+const BOOL_QUERY_CHUNK: usize = 500;
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 pub struct Memory {
@@ -787,6 +789,80 @@ impl SdsWriter {
         Ok(count as u64)
     }
 
+    /// 批量删除若干 id：单次按 id 建布尔查询、向量旁车统一 save 一次。
+    /// 不自动提交——调用方在批末 commit。
+    pub fn delete_ids(&mut self, ids: &[u64]) -> anyhow::Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut deleted = 0usize;
+        // tantivy 布尔查询子句数有上限，分批构造查询。
+        for chunk in ids.chunks(BOOL_QUERY_CHUNK) {
+            let mut clauses: Vec<(Occur, Box<dyn tantivy::query::Query>)> =
+                Vec::with_capacity(chunk.len());
+            for id in chunk {
+                let term = tantivy::Term::from_field_u64(self.index.fields.id, *id);
+                clauses.push((
+                    Occur::Should,
+                    Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+                ));
+            }
+            self.writer
+                .delete_query(Box::new(BooleanQuery::new(clauses)))?;
+            for id in chunk {
+                self.index.metadata.remove(*id);
+            }
+            deleted += chunk.len();
+        }
+        self.sync_vector_removal(ids)?;
+        Ok(deleted)
+    }
+
+    /// 去重：同一 (source, tags) 只保留 id 最大（最新）的一条，删掉历史旧版。
+    /// `source_filter` 给定时只处理 source 包含该子串的条目；`dry_run` 只统计不删。
+    pub fn dedupe_keep_newest(
+        &mut self,
+        source_filter: Option<&str>,
+        dry_run: bool,
+    ) -> anyhow::Result<DedupeStats> {
+        let mut groups: std::collections::HashMap<(String, String), Vec<u64>> =
+            std::collections::HashMap::new();
+        for memory in self.index.export_all()? {
+            if let Some(filter) = source_filter
+                && !memory.source.contains(filter)
+            {
+                continue;
+            }
+            groups
+                .entry((memory.source, memory.tags))
+                .or_default()
+                .push(memory.id);
+        }
+        let keys = groups.len();
+        let mut duplicate_keys = 0usize;
+        let mut victims: Vec<u64> = Vec::new();
+        for ids in groups.values_mut() {
+            if ids.len() > 1 {
+                duplicate_keys += 1;
+                ids.sort_unstable();
+                victims.extend_from_slice(&ids[..ids.len() - 1]);
+            }
+        }
+        let stats = DedupeStats {
+            keys,
+            duplicate_keys,
+            removed: if dry_run { 0 } else { victims.len() },
+            pending_removal: victims.len(),
+            dry_run,
+        };
+        if dry_run || victims.is_empty() {
+            return Ok(stats);
+        }
+        self.delete_ids(&victims)?;
+        self.commit()?;
+        Ok(stats)
+    }
+
     /// 将索引中所有可搜索段合并为一个段，并回收旧段文件。
     pub fn compact(&mut self) -> anyhow::Result<CompactStats> {
         let started_at = std::time::Instant::now();
@@ -899,6 +975,19 @@ pub struct SdsStatus {
     pub files: usize,
     pub fragmentation_rate: f64,
     pub schema_version: u32,
+}
+
+#[derive(serde::Serialize, Debug)]
+pub struct DedupeStats {
+    /// 参与分组的 (source, tags) 键数
+    pub keys: usize,
+    /// 存在多条副本的键数
+    pub duplicate_keys: usize,
+    /// 实际删除的旧条目数（dry_run 时为 0）
+    pub removed: usize,
+    /// 本次可删的旧条目数（dry_run 时用于预览）
+    pub pending_removal: usize,
+    pub dry_run: bool,
 }
 
 #[derive(serde::Serialize, Debug)]

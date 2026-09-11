@@ -78,7 +78,7 @@ enum Command {
         format: String,
     },
     Compact,
-    /// 导入目录下的所有 .md 文件到 sds
+    /// 导入目录下的所有 .md 文件到 sds（同 source+tags 覆盖旧版，文本未变则跳过）
     Import {
         /// 要导入的目录路径
         dir: String,
@@ -88,6 +88,15 @@ enum Command {
         /// 标签（逗号分隔）
         #[arg(long, default_value = "小说,星火燎原")]
         tags: String,
+    },
+    /// 去重：同一 (source, tags) 只保留最新一条，删除历史旧版
+    Dedupe {
+        /// 只处理 source 包含该子串的条目
+        #[arg(long)]
+        source: Option<String>,
+        /// 只统计不删除
+        #[arg(long)]
+        dry_run: bool,
     },
     /// 从兼容的 SQLite 数据库导入记忆
     Migrate {
@@ -106,6 +115,9 @@ enum Command {
         /// 恢复前后都执行完整索引校验
         #[arg(long)]
         verify: bool,
+        /// 只预览：校验备份内容并显示会恢复多少条，不实际覆盖
+        #[arg(long)]
+        dry_run: bool,
     },
     /// 执行标准检索基准
     Benchmark {
@@ -212,6 +224,7 @@ fn cmd_restore(
     data_dir: &std::path::Path,
     source: &std::path::Path,
     verify: bool,
+    dry_run: bool,
 ) -> anyhow::Result<()> {
     let source = source.canonicalize()?;
     let data_dir = data_dir
@@ -221,6 +234,15 @@ fn cmd_restore(
         anyhow::bail!("备份源不能位于当前数据目录内部");
     }
     let before = verify_backup(&source)?;
+    println!("📋 备份内容: {}", serde_json::to_string(&before)?);
+
+    if dry_run {
+        println!("🔍 dry-run 模式：仅预览，不覆盖当前数据");
+        println!("   恢复后会替换: {}", data_dir.display());
+        println!("   当前数据不会被修改");
+        return Ok(());
+    }
+
     if verify {
         println!("📋 恢复前校验: {}", serde_json::to_string(&before)?);
     }
@@ -408,6 +430,10 @@ fn main() -> anyhow::Result<()> {
             let mut writer = SdsWriter::open(&sds_dir)?;
             cmd_import(&mut writer, dir, source, tags)
         }
+        Command::Dedupe { source, dry_run } => {
+            let mut writer = SdsWriter::open(&sds_dir)?;
+            cmd_dedupe(&mut writer, source.as_deref(), *dry_run)
+        }
         Command::Migrate { path } => {
             let mut writer = SdsWriter::open(&sds_dir)?;
             cmd_migrate_sqlite(&mut writer, path)
@@ -416,7 +442,11 @@ fn main() -> anyhow::Result<()> {
             let mut writer = SdsWriter::open(&sds_dir)?;
             cmd_backup(&mut writer, destination)
         }
-        Command::Restore { source, verify } => cmd_restore(&sds_dir, source, *verify),
+        Command::Restore {
+            source,
+            verify,
+            dry_run,
+        } => cmd_restore(&sds_dir, source, *verify, *dry_run),
         Command::Benchmark {
             query,
             repeat,
@@ -768,26 +798,76 @@ fn cmd_import(index: &mut SdsWriter, dir: &str, source: &str, tags: &str) -> any
     }
 
     eprintln!("📋 找到 {} 个 .md 文件，开始导入...", total);
-    let mut count = 0u64;
+
+    // upsert 语义：同一 (source, 完整 tags) 视为同一条记忆——
+    // 文本未变则跳过（幂等）；变了先删旧版再写新版，避免历史版本堆积。
+    let mut existing: std::collections::HashMap<String, Vec<(u64, String)>> =
+        std::collections::HashMap::new();
+    for memory in index.export_all()? {
+        if memory.source == source {
+            existing
+                .entry(memory.tags)
+                .or_default()
+                .push((memory.id, memory.text));
+        }
+    }
+
+    let mut inserted = 0u64;
+    let mut updated = 0u64;
+    let mut skipped = 0u64;
+    let mut processed = 0u64;
     for entry in &entries {
         let content = std::fs::read_to_string(entry)?;
         // 取文件名（不含扩展名）作为额外 tag
         let file_tag = entry.file_stem().unwrap().to_string_lossy();
         let full_tags = format!("{},{}", tags, file_tag);
 
+        if let Some(old) = existing.get(&full_tags) {
+            if old.iter().any(|(_, text)| text == &content) {
+                skipped += 1;
+                processed += 1;
+                if processed.is_multiple_of(100) {
+                    eprint!("  已处理: {} / {} ...\r", processed, total);
+                }
+                continue;
+            }
+            let ids: Vec<u64> = old.iter().map(|(id, _)| *id).collect();
+            index.delete_ids(&ids)?;
+            updated += 1;
+        } else {
+            inserted += 1;
+        }
         index.batch_store(&content, source, &full_tags)?;
-        count += 1;
-        if count.is_multiple_of(100) {
-            eprint!("  已导入: {} / {} ...\r", count, total);
+        processed += 1;
+        if processed.is_multiple_of(100) {
+            eprint!("  已处理: {} / {} ...\r", processed, total);
         }
     }
 
     index.commit()?;
-    eprintln!("  已导入: {} / {} ", count, total);
+    eprintln!("  已处理: {} / {} ", processed, total);
     println!(
-        "✅ 导入完成: {} 条记忆（source={}, tags={}）",
-        count, source, tags
+        "✅ 导入完成: 新增 {} / 更新 {} / 未变跳过 {}（source={}, tags={}）",
+        inserted, updated, skipped, source, tags
     );
+    Ok(())
+}
+
+/// 去重：同一 (source, tags) 只保留最新一条。
+fn cmd_dedupe(index: &mut SdsWriter, source: Option<&str>, dry_run: bool) -> anyhow::Result<()> {
+    let stats = index.dedupe_keep_newest(source, dry_run)?;
+    if dry_run {
+        println!("🔍 去重预演（每个 (source, tags) 保留最新一条）");
+        println!("   分组键:     {}", stats.keys);
+        println!("   重复键:     {}", stats.duplicate_keys);
+        println!("   可删旧条目: {}", stats.pending_removal);
+        return Ok(());
+    }
+    println!("✅ 去重完成");
+    println!("   分组键:     {}", stats.keys);
+    println!("   重复键:     {}", stats.duplicate_keys);
+    println!("   已删旧条目: {}", stats.removed);
+    println!("   提示: 删除后段数会上升，建议再跑一次 `sds compact`");
     Ok(())
 }
 
@@ -804,6 +884,11 @@ fn collect_md_files(
             } else if let Some(ext) = path.extension() {
                 let ext = ext.to_string_lossy().to_lowercase();
                 if ext == "md" || ext == "txt" {
+                    // 跳过 Syncthing 同步冲突文件
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.contains(".sync-conflict") {
+                        continue;
+                    }
                     files.push(path);
                 }
             }

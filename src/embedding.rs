@@ -177,13 +177,31 @@ struct EmbedData {
 
 impl HttpEmbedder {
     pub fn new(cfg: EmbedConfig) -> anyhow::Result<Self> {
-        let client = reqwest::blocking::Client::builder()
+        let mut builder = reqwest::blocking::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(3))
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs(30));
+        // 本地 embedding 服务（llama-server 等）必须绕过系统代理：
+        // reqwest 默认读 http_proxy/all_proxy，会把 127.0.0.1 也发给代理，
+        // 常见 Clash 拦截 localhost 后回 502。检测回环/本机地址时强制直连。
+        if is_loopback_url(&cfg.url) {
+            builder = builder.no_proxy();
+        }
+        let client = builder
             .build()
             .context("构建 reqwest HTTP client 失败（请检查 TLS 后端或代理设置，如 HTTPS_PROXY/SSL_CERT_FILE）")?;
         Ok(Self { cfg, client })
     }
+}
+
+/// 判断 URL 是否指向本机回环地址。覆盖本机 embedding 服务的常见写法。
+fn is_loopback_url(url: &str) -> bool {
+    let s = url.trim_start();
+    s.starts_with("http://127.0.0.1")
+        || s.starts_with("http://localhost")
+        || s.starts_with("http://[::1]")
+        || s.starts_with("https://127.0.0.1")
+        || s.starts_with("https://localhost")
+        || s.starts_with("https://[::1]")
 }
 
 impl Embedder for HttpEmbedder {
@@ -952,5 +970,20 @@ mod tests {
         unsafe { std::env::set_var("HOME", tmp2.path()) };
         let cfg = EmbedConfig::load().expect("旧版配置应兼容");
         assert_eq!(cfg.max_tokens, 480, "旧版无字段时默认 480");
+    }
+
+    // 回环 URL 检测：本机 embedding 服务必须绕过系统代理
+    #[test]
+    fn test_it_loopback_001_detects_local_embedding_hosts() {
+        assert!(is_loopback_url("http://127.0.0.1:8081/v1/embeddings"));
+        assert!(is_loopback_url("http://localhost:8081/v1/embeddings"));
+        assert!(is_loopback_url("http://[::1]:8081/v1/embeddings"));
+        assert!(is_loopback_url("https://127.0.0.1/v1"));
+        assert!(is_loopback_url("  http://127.0.0.1/v1")); // 前导空格
+        // 非本机走代理路径
+        assert!(!is_loopback_url("https://api.openai.com/v1"));
+        assert!(!is_loopback_url("http://192.168.1.50/v1"));
+        assert!(!is_loopback_url("http://0.0.0.0/v1")); // 监听地址不当本机
+        assert!(!is_loopback_url(""));
     }
 }
