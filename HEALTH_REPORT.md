@@ -90,3 +90,36 @@
 3. `text` 字段以 raw tokenizer 整段入索引，`.term` 约 101 MB；若要压体积需改分词策略，会牵动既有索引（须重建），暂不动
 4. 建议把 `sds gc` 挂到 crontab 每周一次，或依赖启动时 GC + 定期 `compact`
 
+---
+
+## 2026-11-30 第三轮（单条 store 的尾延迟）
+
+**总评**：✅ 揪出并修掉「一次普通 `store` 卡 23 秒」的根因
+
+| # | 检查项 | 状态 | 发现 |
+|---|---|---|---|
+| A1 | 单条 store 实测 | ✅ | 常规约 100 ms；每跨过 32 个 segment 的那一次 **23.1 s**（整库 236 MB 重写） |
+| A2 | 阶段剖析 | ✅ | 同样的 open/write/commit 在**进程内**只要 52 ms（open 33 + write 0.1 + commit 19）→ 慢的不是 IO |
+| A3 | 根因 | ✅ | `commit()` 在段数 > 32 时调 `merge_all_segments()`，循环把全部段（含 217 MB 大段）合成 1 个 |
+| A4 | 修复 | ✅ | 改为有界归并：只合「文档数最少的 8 个段」，每次提交最多 2 轮，**最大段永不参与** |
+
+### 实测（236 MB / 14 094 条的实库副本，连写 40 条）
+
+| 指标 | 修前 | 修后 |
+|---|---|---|
+| 中位 | 100 ms | 100 ms |
+| p95 | 23 秒（踩中归并） | **129 ms** |
+| 最大 | **23 123 ms** | **129 ms** |
+| 段数 | 归并后塌到 1，再涨回 32 | 稳定在 26–32 |
+
+### 说明
+
+1. `sds compact` 仍是**显式整库归并**（会重写全部段，23 秒级），保留原语义。
+2. 单条 store 的约 100 ms 下限来自「每次命令都要 open + commit」：open 33 ms（metadata 1.4 MB + vectors 27 MB）、commit 19 ms、进程启动。要再降需要常驻守护进程，不在本轮。
+3. `tests/prof_store.rs` 是 `#[ignore]` 的阶段剖析探针（`SDS_PROF_DIR` 指向副本 + `cargo test --release --test prof_store -- --ignored --nocapture`），排障时可复用。
+
+### MCP 部署现状
+
+`~/.local/bin/sds-mcp` 已是新版本；但正在运行的两个 `sds-mcp` 是 `hermes-gateway.service` 的子进程（已运行 2 天 3 小时），仍是旧代码。
+网关没有「只重启 MCP 子进程」的命令，需要 `systemctl --user restart hermes-gateway.service`（会中断该网关下的会话），或等下次网关重启自动生效。
+
