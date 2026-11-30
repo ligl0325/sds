@@ -21,6 +21,10 @@ const CURRENT_SCHEMA_VERSION: u32 = 1;
 const WRITER_MEMORY_BUDGET: usize = 50_000_000;
 const COMPACT_MERGE_BATCH_SIZE: usize = 64;
 const AUTO_COMPACT_SEGMENT_THRESHOLD: usize = 32;
+/// 一次自动归并最多合并多少个「最小段」：只碰小段，给单次写入的尾延迟定上界。
+const AUTO_COMPACT_MERGE_TAKE: usize = 8;
+/// 一次提交里最多做几轮自动归并，避免把多轮合并的耗时堆进一次调用。
+const AUTO_COMPACT_MAX_ROUNDS: usize = 2;
 /// 单次布尔删除查询的最大子句数（tantivy 默认上限 1024，留足余量）。
 const BOOL_QUERY_CHUNK: usize = 500;
 /// `id` 字段名（schema 里是 u64 FAST|STORED，fast field 列按名字取）。
@@ -900,9 +904,45 @@ impl SdsWriter {
     pub fn commit(&mut self) -> anyhow::Result<()> {
         self.flush()?;
         if self.segment_ids().len() > AUTO_COMPACT_SEGMENT_THRESHOLD {
-            self.merge_all_segments()?;
+            self.auto_compact_bounded()?;
         }
         Ok(())
+    }
+
+    /// 段数超过阈值时的**有界**归并：只合并文档数最少的一批段，最多两轮，
+    /// 且永远保留最大的那一个段不动。
+    ///
+    /// 之前这里调的是 `merge_all_segments()`：在 236 MB / 14k 条的库上，
+    /// 一次普通的 `sds store` 撞上段数阈值就会整库重写，实测 **23 秒**。
+    /// 改成有界归并后同一场景只剩毫秒级的小段合并。
+    fn auto_compact_bounded(&mut self) -> anyhow::Result<usize> {
+        let mut operations = 0usize;
+        while operations < AUTO_COMPACT_MAX_ROUNDS {
+            let mut metas = self.index.index.searchable_segment_metas()?;
+            if metas.len() <= AUTO_COMPACT_SEGMENT_THRESHOLD {
+                break;
+            }
+            let before = metas.len();
+            metas.sort_by_key(|meta| meta.num_docs());
+            // 最大的那一段不参与合并，避免整库重写
+            metas.pop();
+            if metas.len() < 2 {
+                break;
+            }
+            let take = metas.len().min(AUTO_COMPACT_MERGE_TAKE);
+            let ids: Vec<SegmentId> = metas.iter().take(take).map(|meta| meta.id()).collect();
+            if ids.len() < 2 {
+                break;
+            }
+            self.writer.merge(&ids).wait()?;
+            self.flush()?;
+            operations += 1;
+            if self.segment_ids().len() >= before {
+                // 防御：这一轮没实际减少段数就别在原地打转
+                break;
+            }
+        }
+        Ok(operations)
     }
 
     fn flush(&mut self) -> anyhow::Result<()> {

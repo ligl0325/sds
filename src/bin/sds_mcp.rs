@@ -360,6 +360,13 @@ fn main() -> Result<()> {
             }
         };
 
+        // A request without an "id" is a notification (JSON-RPC 2.0) and must never be
+        // answered. Replying with "id": null is not a valid JSON-RPC message: the MCP
+        // client cannot parse it and logs "Failed to parse JSONRPC message from server".
+        if request.id.is_none() {
+            continue;
+        }
+
         let response = handle_request(&sds_dir, &request);
         let resp_str = serde_json::to_string(&response)?;
         let _ = writeln!(stdout, "{}", resp_str);
@@ -391,6 +398,7 @@ fn handle_request(data_dir: &Path, request: &JsonRpcRequest) -> JsonRpcResponse 
         },
 
         // ── 初始化通知（无需响应） ──
+        // 通知已在分发前被过滤（见 main 循环），这个分支不会被写出。
         "notifications/initialized" => {
             JsonRpcResponse {
                 jsonrpc: "2.0",
