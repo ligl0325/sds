@@ -45,7 +45,7 @@ sds gc
 
 `text`（必填）、`source`、`tags`、`memory_type`、`importance`、`dedupe`、`upsert_id`。
 行内缺省时回落到命令行参数；`upsert_id` 必须已存在（否则报错，不静默新建）。
-出错即停、返回码 2，**已提交的前缀保留**（streaming 语义）。
+出错即停并返回非零码，**已提交的前缀保留**（streaming 语义）。
 
 ## 安装
 
@@ -163,7 +163,35 @@ sds compact
 
 将全部可搜索 Segment 以每批 64 段的方式分轮归并，直到只剩 1 段，同时回收旧段文件。命令输出合并前后的 Segment 数、文件数、索引大小、文档数、合并批次和耗时。
 
-SDS自行管理段生命周期：写入提交后若 Segment 数超过 32，会自动执行分批归并，避免CLI逐条写入再次造成长期碎片化。
+SDS 自行管理段生命周期：写入提交后若 Segment 数超过 32，会做一次**有界归并**——只合并文档数最少的 8 个段、每次提交最多两轮，**最大的段永不参与**。
+这样既控制碎片，又不会让一条普通 `sds store` 变成整库重写（曾经是 23 秒级，现在是百毫秒级）。
+
+### store-batch — 批量写入
+
+```bash
+printf '%s\n' '{"text":"甲","source":"cli","tags":"demo"}' | sds store-batch --file - --commit-every 500
+sds store-batch --file /tmp/batch.jsonl --commit-every 500 --json
+```
+
+| 参数 | 说明 | 默认值 |
+|------|------|--------|
+| `--file` | JSONL 路径，`-` 表示 stdin | `-` |
+| `--source` / `--tags` | 行内缺省时的默认来源/标签 | `cli` / `""` |
+| `--commit-every` | 每多少行提交一次（0=只在结束时提交） | `500` |
+| `--json` | 逐行输出 `{line,id,outcome}` | 否 |
+
+每行字段：`text`（必填）、`source`、`tags`、`memory_type`、`importance`、`dedupe`、`upsert_id`。
+不逐条 `commit`，所以比逐条 `store` 快三个数量级（实库副本实测 1237 ms/行 → 7157 行/秒）。
+
+### gc — 回收孤儿临时文件
+
+```bash
+sds gc --dry-run
+sds gc --json
+```
+
+先让 tantivy 清掉自己登记过的垃圾文件，再兜底扫描 `tantivy_index/.tmp*`（**只删修改时间超过 10 分钟**的，避免误删正在写入的临时文件）。
+`sds status` 会报告 `tmp_files` / `tmp_size`；进程被强杀后这俩数字会涨，跑一次 `sds gc` 即可。
 
 ### migrate — 从 SQLite 导入
 
@@ -216,6 +244,32 @@ sds search "睡眠建议" --mode lexical   # 强制纯词法
 
 多个只读进程可以并发查询；同一时间只允许一个写入进程。写入句柄不在 `Drop` 中隐式提交，批量操作必须显式 `commit()`。
 
+## 测试与压测
+
+```bash
+# 全量测试（含 CLI 黑盒与 MCP 协议契约）
+cargo test
+
+# CI 同款静态检查
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+
+# 极限压测（20k 文档，约 4 分钟，结果写 docs/stress-report.md）
+cargo build --release
+python3 scripts/stress.py --bin ./target/release/sds --docs 20000 --out docs/stress-report.md
+```
+
+| 测试文件 | 覆盖 |
+|---|---|
+| `tests/index_modes.rs` | 读写句柄共存、写锁互斥、方向性 schema、计数器原子性、compact |
+| `tests/batch_store.rs` / `batch_edge.rs` | 批量写入、批内去重、连续 upsert、1 MB 文档、Unicode/emoji |
+| `tests/bounded_merge.rs` | 跨段阈值连写不丢文档、段数受控、显式 compact 仍合到 1 段 |
+| `tests/semantic_lookup.rs` / `hybrid_search.rs` | 按 id 取回与全量导出逐字段一致、RRF 融合、语义召回红线 |
+| `tests/cli_e2e.rs` / `cli_concurrency.rs` | 命令行端到端、JSON 形状、退出码、并发只读 |
+| `tests/mcp_notifications.rs` / `mcp_protocol.rs` | 通知不回包、initialize/tools/list/tools/call、错误码 |
+| `tests/gc.rs` | 孤儿临时文件回收、太新的不动、dry-run 只报不删 |
+| `tests/query_limits.rs` | 查询词 128 字上限（无空格超长串按短语解析的代价） |
+
 ## Schema版本
 
 当前Schema为v1，版本记录在 `~/.sds/schema_version`。没有版本文件的早期索引按兼容v1读取；未来遇到高于当前程序的版本会拒绝写入并提示升级，避免静默破坏数据。
@@ -225,8 +279,8 @@ sds search "睡眠建议" --mode lexical   # 强制纯词法
 - **引擎**：Tantivy 0.26（Rust 全文检索引擎）
 - **分词**：cang-jie（jieba 中文分词）
 - **排序**：BM25
-- **索引大小**：96.8MB / 9443 条（1个 Segment）
-- **实测检索**：约 10ms，RSS 约 6.7MB
+- **实测（i5-4210U / 7.7GB，release）**：2 万条入库 4.0 s（约 5000 条/秒，峰值 RSS 125 MB）；词法检索 p50 45 ms / p95 50 ms；2 万条索引 7.4 MB
+- **压测脚本**：`python3 scripts/stress.py --docs 20000`，结果见 `docs/stress-report.md`
 
 ## 数据存储
 

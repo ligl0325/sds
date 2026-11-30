@@ -127,3 +127,51 @@
   **不再是 `(deleted)` 的旧 inode**，即通知修复与按 id 取回都已生效；
 - 代价：该网关下的会话会被中断一次（本次已知并接受）。
 
+---
+
+## 2026-11-30 第四轮（测试套件补齐 + 极限压测）
+
+**总评**：✅ 测试从 41 个单元 + 24 个集成扩到 **41 单元 + 61 集成**；压测跑出并修掉一个真实的查询上限问题
+
+### 新增测试（22 个用例）
+
+| 文件 | 覆盖 |
+|---|---|
+| `tests/cli_e2e.rs`（8） | 命令行端到端：store/status/search/list/export/delete、store-batch 走 stdin、坏 JSON 与缺 text 的行号报错、commit-every 0/1、gc、无 embedding 时的词法降级 |
+| `tests/mcp_protocol.rs`（6） | initialize、tools/list、tools/call（空库 / store+search）、未知方法 -32601、未知工具、坏 JSON -32700 |
+| `tests/batch_edge.rs`（4） | 1 MB 文档往返、Unicode/emoji、批内去重、连续 upsert 保持单行 |
+| `tests/bounded_merge.rs`（2） | 跨段阈值连写 70 条不丢文档/段数受控、显式 compact 仍合到 1 段 |
+| `tests/query_limits.rs`（2） | 查询词按字符截断（不切坏 UTF-8）、超长查询不报错 |
+
+### 极限压测（i5-4210U / 7.7 GB / release，2 万条）
+
+| 场景 | 结果 |
+|---|---|
+| 批量入库 20000 条 / 3.9 MB JSONL | 4.02 s（**4972 条/秒**，峰值 RSS **125 MB**） |
+| 入库后索引 | 29 段 / 7.4 MB |
+| 词法检索（30 次不同查询，top=10） | p50 **45 ms** / p95 50 ms |
+| 单条 store × 60（跨段阈值） | p50 78 ms / p95 132 ms / **max 157 ms**（无整库重写） |
+| 8 并发 × 24 次检索 | 0.48 s 全部成功 |
+| 双进程同时写 × 10 轮 | 10 成功 / 10 被写锁拒绝，**无脏写**（memories 精确 +10） |
+| 单条 1 MB 文本 | 0.50 s |
+| 8000 字查询 | **64 ms**（修前 2966 ms） |
+| 退化输入（空/纯标点/emoji/单字/4000 字英文） | 全部不 panic；空查询按设计拒绝 |
+| 手造 200 个孤儿 `.tmp*` | 0.04 s 全回收，剩余 0 |
+
+### 压测发现并修掉的问题
+
+**超长查询没有上限**：8000 字查询耗时 2966 ms。根因是无空格中文查询会被 tantivy 解析成**短语查询**，短语长度≈词数，代价随长度线性涨。
+修复：`MAX_QUERY_CHARS = 128`（按字符截断，`clamp_query()`），词法路径与 embedding 查询向量共用。
+修复后同一查询 **64 ms**（46×），并补 `tests/query_limits.rs` 锁住行为。
+
+### 复现方式
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo build --release
+python3 scripts/stress.py --bin ./target/release/sds --docs 20000 --out docs/stress-report.md
+```
+
+压测数据全部写在 `/tmp/sds_stress_home`（脚本退出即删），不碰 `~/.sds`。
+
