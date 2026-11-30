@@ -5,9 +5,23 @@
 | 项目 | 值 |
 |---|---|
 | 部署二进制 | `/home/lgl/.local/bin/sds` |
-| 源码基线 | `master` v0.4.0（9804e4f docs(readme): hybrid search usage） |
+| 源码基线 | `master` v0.4.0（ebbcb63）＋ 2026-11-30 本地改动（语义检索取回 / 批量写入 / 临时文件回收） |
 | 二进制版本 | `sds 0.4.0` |
-| SHA-256 | `3f3e85e39a943006cd89276d2191e3ee5f5ad1640d6fe77ac87bb2917dfbb0e3` |
-| Rust工具链 | `1.96.0` |
+| SHA-256 | `4f53d7711617568a2d8364f0fe392474d7ea87d6a1477667f5495606e98940ba` |
+| Rust工具链 | `1.95.0`（rustc 1.95.0 / cargo 1.95.0） |
+| 构建日期 | 2026-11-30 |
+| 回滚备份 | `~/.local/bin/sds.bak-20261130`（旧 SHA 3f3e85e3…） |
+
+## 2026-11-30 变更与实测（实库 14 094 条）
+
+| 项目 | 修前 | 修后 |
+|---|---|---|
+| `sds search --mode auto` | 0.755 s | **0.120 s**（稳态） |
+| `sds search --mode lexical` | 0.081 s | 0.080 s |
+| `tantivy_index` 占用 | 1037.0 MB / 2527 文件 | **235.6 MB / 143 文件** |
+| `status.tmp_files` | 2384 | 0 |
+| 批量写入（实库副本） | 1237 ms/行 | **7157 行/秒**（`store-batch`） |
+
+新增命令：`sds store-batch`、`sds gc`；`sds status` 增加 `tmp_files` / `tmp_size`。
 
 ## 可复现验证

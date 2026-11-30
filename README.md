@@ -29,7 +29,23 @@ sds list --limit 10
 
 # JSON 输出（Agent 友好）
 sds search "调研" --json --top 5
+
+# 批量写入：JSONL 每行一条，每 N 行提交一次（比逐条 store 快三个数量级）
+printf '%s\n' '{"text":"记忆一","source":"cli","tags":"demo"}' > /tmp/batch.jsonl
+sds store-batch --file /tmp/batch.jsonl --commit-every 500
+# 也可以从标准输入读
+printf '%s\n' '{"text":"记忆二","tags":"demo"}' | sds store-batch --file -
+
+# 回收孤儿临时文件（进程被强杀会留下 .tmp*，索引目录可能被撑大）
+sds gc --dry-run
+sds gc
 ```
+
+### 批量写入的 JSONL 字段
+
+`text`（必填）、`source`、`tags`、`memory_type`、`importance`、`dedupe`、`upsert_id`。
+行内缺省时回落到命令行参数；`upsert_id` 必须已存在（否则报错，不静默新建）。
+出错即停、返回码 2，**已提交的前缀保留**（streaming 语义）。
 
 ## 安装
 

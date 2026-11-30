@@ -61,3 +61,32 @@
 1. 安装 `cargo-audit` 后跑一次依赖 CVE 扫描
 2. 考虑在 `.gitignore` 加 `*.sync-conflict*` 防止再导入
 3. `sds restore` 目前只能覆盖式恢复（无 `--target`），考虑加 dry-run 模式
+
+---
+
+## 2026-11-30 第二轮（检索取回 / 批量写入 / 临时文件）
+
+**总评**：✅ 三项已修；混合检索 0.755 s → **0.120 s**；索引目录 1037 MB → **235.6 MB**
+
+| # | 检查项 | 状态 | 发现 |
+|---|---|---|---|
+| A1 | 构建链 | ✅ | `cargo test`：lib 41 + 集成 37 全通过；`cargo clippy --all-targets` 零警告 |
+| A2 | 混合检索耗时 | ✅ 已修 | 先实测：**无命中查询也要 0.756 s**，连打 5 次完全一致 → 与命中数/冷启动/embedding 无关（embedding 往返仅 11–27 ms）。根因：`semantic_search()` 用 `export_all()` 全量反序列化 14 094 条，只为取回 100 个候选 |
+| A3 | 索引体积异常 | ✅ 已修 | `tantivy_index` 1037 MB 里 **801.4 MB 是 2 384 个 `.tmp*` 孤儿文件**（被强杀的 writer 残留），真实索引 235.6 MB；segment 仅 23 个、碎片率 0.04%，不是碎片问题 |
+| A4 | 批量写入 | ✅ 新增 | `sds store-batch`（JSONL）：实库副本上逐条 `store` 1237 ms/行，批量 0.14 ms/行 |
+| A5 | 静态检查 | ✅ | 新增 `tmp_stats` 等无死代码，clippy 零警告 |
+
+### 本轮改动
+
+1. `SdsIndex::fetch_by_ids()`：用 `id` 的 fast field 列定位 `DocAddress`，只反序列化命中的文档；`semantic_search()` 改用它
+2. `SdsWriter::batch_store_with_options()` + `sds store-batch`：批量写入**不逐条 commit**，`dedupe` 只查 metadata 哈希索引（不再 `export_all`）
+3. `SdsWriter::gc()` + `sds gc`：启动时自动 `garbage_collect_files()`（失败不阻断），另有兜底扫描（只删 mtime ≥ 10 分钟的 `.tmp*`）；`sds status` 增加 `tmp_files` / `tmp_size`
+4. 新增测试：`tests/batch_store.rs`、`tests/gc.rs`、`tests/semantic_lookup.rs`（`fetch_by_ids` 与「export_all 后过滤」逐字段对齐）
+
+### 遗留与建议
+
+1. **既有未提交改动**：`src/bin/sds_mcp.rs` 有一处 JSON-RPC notification 不回包的修复，本次构建带上了它，但未纳入本次提交
+2. 单条 `sds store` 在实库上仍约 1.2 s/行（每次命令都要 open：读 metadata 1.4 MB + vectors 27 MB + commit）；要再快只能常驻守护进程，或改用 `store-batch`
+3. `text` 字段以 raw tokenizer 整段入索引，`.term` 约 101 MB；若要压体积需改分词策略，会牵动既有索引（须重建），暂不动
+4. 建议把 `sds gc` 挂到 crontab 每周一次，或依赖启动时 GC + 定期 `compact`
+
