@@ -23,6 +23,10 @@ const COMPACT_MERGE_BATCH_SIZE: usize = 64;
 const AUTO_COMPACT_SEGMENT_THRESHOLD: usize = 32;
 /// 单次布尔删除查询的最大子句数（tantivy 默认上限 1024，留足余量）。
 const BOOL_QUERY_CHUNK: usize = 500;
+/// `id` 字段名（schema 里是 u64 FAST|STORED，fast field 列按名字取）。
+const ID_FIELD_NAME: &str = "id";
+/// `gc` 默认可回收的最小文件年龄（秒）：留出余量，避免误删活跃 writer 的临时文件。
+pub const GC_MIN_AGE_SECS: u64 = 600;
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 pub struct Memory {
@@ -49,6 +53,56 @@ pub struct SdsIndex {
     metadata: MetadataStore,
     /// 向量旁车；None 表示数据目录无 vectors.bin（纯词法模式）。
     vectors: Option<VectorStore>,
+}
+
+/// 批量写入选项：语义同 `store_with_options`，但由调用方控制提交时机。
+#[derive(Debug, Clone)]
+pub struct BatchStoreOptions<'a> {
+    pub memory_type: &'a str,
+    pub importance: f64,
+    pub dedupe: bool,
+    pub upsert_id: Option<u64>,
+}
+
+impl Default for BatchStoreOptions<'_> {
+    fn default() -> Self {
+        Self {
+            memory_type: "fact",
+            importance: 50.0,
+            dedupe: false,
+            upsert_id: None,
+        }
+    }
+}
+
+/// 单条批量写入的结果。
+#[derive(Debug)]
+pub enum BatchOutcome {
+    /// 新写入
+    Inserted(Memory),
+    /// 命中同文本（dedupe），未写入
+    Skipped(Memory),
+    /// 按 upsert_id 覆盖
+    Replaced(Memory),
+}
+
+impl BatchOutcome {
+    pub fn memory(&self) -> &Memory {
+        match self {
+            BatchOutcome::Inserted(memory)
+            | BatchOutcome::Skipped(memory)
+            | BatchOutcome::Replaced(memory) => memory,
+        }
+    }
+
+    /// 结果类型名，供 CLI JSON 输出。
+    pub fn kind(&self) -> &'static str {
+        match self {
+            BatchOutcome::Inserted(_) => "inserted",
+            BatchOutcome::Skipped(_) => "skipped",
+            BatchOutcome::Replaced(_) => "replaced",
+        }
+    }
 }
 
 /// 写入索引句柄：持有进程级文件锁和 Tantivy IndexWriter。
@@ -272,6 +326,39 @@ impl SdsIndex {
         }
     }
 
+    /// 按 id 取回记忆：用 `id` 的 fast field 列定位 DocAddress，
+    /// 只反序列化命中的那几条，避免 `export_all` 的全量扫描。
+    pub fn fetch_by_ids(
+        &self,
+        ids: &std::collections::HashSet<u64>,
+    ) -> anyhow::Result<Vec<Memory>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let searcher = self.reader.searcher();
+        let mut results = Vec::with_capacity(ids.len());
+        for (segment_ord, segment_reader) in searcher.segment_readers().iter().enumerate() {
+            let id_column = segment_reader.fast_fields().u64(ID_FIELD_NAME)?;
+            for doc_id in 0..segment_reader.max_doc() {
+                let Some(id) = id_column.first(doc_id) else {
+                    continue;
+                };
+                if !ids.contains(&id) {
+                    continue;
+                }
+                let address = tantivy::DocAddress {
+                    segment_ord: segment_ord as u32,
+                    doc_id,
+                };
+                if let Ok(document) = searcher.doc::<TantivyDocument>(address) {
+                    results.push(self.doc_to_memory(&document));
+                }
+            }
+        }
+        results.sort_by_key(|memory| memory.id);
+        Ok(results)
+    }
+
     /// 语义检索：余弦暴力召回 → 按 id 取回 Memory → tag/source 过滤。
     ///
     /// 向量层没有 tag/source 字段，过滤只能在取回后做，
@@ -293,12 +380,10 @@ impl SdsIndex {
         }
 
         let wanted: std::collections::HashSet<u64> = hits.iter().map(|(id, _)| *id).collect();
-        // 数据量小：全量扫描一次建 id->Memory 映射，避免逐 id 查询。
+        // 只取命中的那 100 条：走 id 的 fast field 定位，不做全量反序列化。
         let mut by_id: std::collections::HashMap<u64, Memory> = std::collections::HashMap::new();
-        for memory in self.export_all()? {
-            if wanted.contains(&memory.id) {
-                by_id.insert(memory.id, memory);
-            }
+        for memory in self.fetch_by_ids(&wanted)? {
+            by_id.insert(memory.id, memory);
         }
 
         let mut results = Vec::with_capacity(hits.len());
@@ -366,6 +451,8 @@ impl SdsIndex {
                 (((segments.saturating_sub(1)) as f64 / memories as f64) * 100.0).min(100.0)
             },
             schema_version: self.schema_version,
+            tmp_files: tmp_stats(&index_dir).0,
+            tmp_size: tmp_stats(&index_dir).1,
         }
     }
 
@@ -532,6 +619,28 @@ impl SdsIndex {
     }
 }
 
+/// 统计索引目录里 `.tmp*` 文件的个数与总字节数。
+fn tmp_stats(index_dir: &Path) -> (usize, u64) {
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    let Ok(entries) = std::fs::read_dir(index_dir) else {
+        return (0, 0);
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with(".tmp") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            count += 1;
+            bytes += meta.len();
+        }
+    }
+    (count, bytes)
+}
+
 /// 时间衰减分：按 180 天半衰指数衰减，越新越接近 1。
 fn recency_score(created_at: f64, now: f64) -> f64 {
     let age_days = ((now - created_at) / 86_400.0).max(0.0);
@@ -611,6 +720,10 @@ impl SdsWriter {
         let writer = index.index.writer(WRITER_MEMORY_BUDGET)?;
         // CLI进程生命周期很短，后台合并来不及完成；统一由SDS显式管理段生命周期。
         writer.set_merge_policy(Box::new(NoMergePolicy));
+        // 上次进程被强杀会留下 .tmp* 垃圾，启动时让 tantivy 回收一次（失败不阻断）。
+        if let Err(err) = writer.garbage_collect_files().wait() {
+            eprintln!("⚠️ 启动时垃圾回收失败（忽略）：{err}");
+        }
         Ok(Self {
             index,
             writer,
@@ -669,6 +782,21 @@ impl SdsWriter {
         memory_type: &str,
         importance: f64,
     ) -> anyhow::Result<Memory> {
+        let memory = self.replace_inner(id, text, source, tags, memory_type, importance)?;
+        self.commit()?;
+        Ok(memory)
+    }
+
+    /// 覆盖写入但不提交：`replace` 与批量 upsert 共用。
+    fn replace_inner(
+        &mut self,
+        id: u64,
+        text: &str,
+        source: &str,
+        tags: &str,
+        memory_type: &str,
+        importance: f64,
+    ) -> anyhow::Result<Memory> {
         let term = tantivy::Term::from_field_u64(self.index.fields.id, id);
         let query = TermQuery::new(term, IndexRecordOption::Basic);
         if self
@@ -695,23 +823,78 @@ impl SdsWriter {
         );
         // 文本已变，旧向量过期：移除旁车向量，待下次 sds embed 回填。
         self.sync_vector_removal(&[id])?;
-        self.commit()?;
         Ok(memory)
     }
 
     /// 批量写入，不自动提交；调用方完成批次后必须调用 commit。
     pub fn batch_store(&mut self, text: &str, source: &str, tags: &str) -> anyhow::Result<Memory> {
-        let memory = self.write_doc(text, source, tags)?;
+        let outcome =
+            self.batch_store_with_options(text, source, tags, &BatchStoreOptions::default())?;
+        Ok(match outcome {
+            BatchOutcome::Inserted(memory)
+            | BatchOutcome::Skipped(memory)
+            | BatchOutcome::Replaced(memory) => memory,
+        })
+    }
+
+    /// 批量写入一条（带选项，**不提交**）。
+    ///
+    /// 与 `store_with_options` 的唯一差别是不调用 `commit`：批量场景由调用方
+    /// 每 N 条提交一次，避免每条一次 segment 提交。`dedupe` 只查 metadata 的
+    /// 哈希索引（O(1)），不做 `export_all` 全量导出。
+    pub fn batch_store_with_options(
+        &mut self,
+        text: &str,
+        source: &str,
+        tags: &str,
+        opts: &BatchStoreOptions<'_>,
+    ) -> anyhow::Result<BatchOutcome> {
+        if text.trim().is_empty() {
+            anyhow::bail!("text 不能为空");
+        }
+        if let Some(id) = opts.upsert_id {
+            let ids: std::collections::HashSet<u64> = std::iter::once(id).collect();
+            if self.fetch_by_ids(&ids)?.is_empty() {
+                anyhow::bail!("未找到要 upsert 的记忆 id={id}");
+            }
+            let memory =
+                self.replace_inner(id, text, source, tags, opts.memory_type, opts.importance)?;
+            return Ok(BatchOutcome::Replaced(memory));
+        }
+        if opts.dedupe {
+            let hash = text_hash(text);
+            if let Some(id) = self.index.metadata.find_hash(&hash) {
+                // 同文本已在 metadata 里：即使那条还没提交（取不回文档），也算跳过，
+                // 不能退化成再写一条。
+                let ids: std::collections::HashSet<u64> = std::iter::once(id).collect();
+                let existing = self.fetch_by_ids(&ids)?.into_iter().next();
+                let meta = self.index.metadata.get_or_default(id);
+                let memory = existing.unwrap_or(Memory {
+                    id,
+                    text: text.to_string(),
+                    source: source.to_string(),
+                    tags: tags.to_string(),
+                    created_at: meta.updated_at,
+                    score: None,
+                    memory_type: meta.memory_type.clone(),
+                    importance: meta.importance,
+                });
+                return Ok(BatchOutcome::Skipped(memory));
+            }
+        }
+        let mut memory = self.write_doc(text, source, tags)?;
+        memory.memory_type = opts.memory_type.to_string();
+        memory.importance = opts.importance.clamp(0.0, 100.0);
         self.index.metadata.insert(
             memory.id,
             MemoryMeta {
-                memory_type: "fact".to_string(),
-                importance: 50.0,
+                memory_type: memory.memory_type.clone(),
+                importance: memory.importance,
                 text_hash: text_hash(text),
                 updated_at: chrono::Utc::now().timestamp() as f64,
             },
         );
-        Ok(memory)
+        Ok(BatchOutcome::Inserted(memory))
     }
 
     pub fn commit(&mut self) -> anyhow::Result<()> {
@@ -894,6 +1077,60 @@ impl SdsWriter {
         })
     }
 
+    /// 回收孤儿临时文件。
+    ///
+    /// 1. `garbage_collect_files()` 清 tantivy 登记过的文件（正常退出会清，被强杀会漏）；
+    /// 2. 兜底扫 `tantivy_index/.tmp*`，只删修改时间早于 `min_age` 的，
+    ///    避免误删正在写入的 writer 的临时文件。
+    pub fn gc(&mut self, dry_run: bool, min_age: std::time::Duration) -> anyhow::Result<GcStats> {
+        let index_dir = self.index.data_dir.join(INDEX_DIR);
+        let mut gc_collected = 0usize;
+        if !dry_run {
+            match self.writer.garbage_collect_files().wait() {
+                Ok(result) => gc_collected = result.deleted_files.len(),
+                Err(err) => eprintln!("⚠️ tantivy 垃圾回收失败：{err}"),
+            }
+        }
+
+        let now = std::time::SystemTime::now();
+        let mut swept_files = 0usize;
+        let mut swept_bytes = 0u64;
+        for entry in std::fs::read_dir(&index_dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with(".tmp") {
+                continue;
+            }
+            let meta = entry.metadata()?;
+            if !meta.is_file() {
+                continue;
+            }
+            let age = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .unwrap_or_default();
+            if age < min_age {
+                continue;
+            }
+            swept_files += 1;
+            swept_bytes += meta.len();
+            if !dry_run {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+
+        let (remaining_tmp_files, remaining_tmp_bytes) = tmp_stats(&index_dir);
+        Ok(GcStats {
+            gc_collected,
+            swept_files,
+            swept_bytes,
+            remaining_tmp_files,
+            remaining_tmp_bytes,
+            dry_run,
+        })
+    }
+
     fn merge_all_segments(&mut self) -> anyhow::Result<usize> {
         let mut merge_operations = 0;
         while self.segment_ids().len() > 1 {
@@ -966,6 +1203,22 @@ impl Deref for SdsWriter {
     }
 }
 
+/// 临时文件回收统计。
+#[derive(serde::Serialize, Debug)]
+pub struct GcStats {
+    /// tantivy 的 garbage_collect_files 删除的文件数
+    pub gc_collected: usize,
+    /// 兜底扫描删除的 .tmp* 文件数
+    pub swept_files: usize,
+    /// 兜底扫描删除的字节数
+    pub swept_bytes: u64,
+    /// 剩余 .tmp* 文件数
+    pub remaining_tmp_files: usize,
+    /// 剩余 .tmp* 字节数
+    pub remaining_tmp_bytes: u64,
+    pub dry_run: bool,
+}
+
 #[derive(serde::Serialize, Debug)]
 pub struct SdsStatus {
     pub memories: u64,
@@ -975,6 +1228,10 @@ pub struct SdsStatus {
     pub files: usize,
     pub fragmentation_rate: f64,
     pub schema_version: u32,
+    /// 索引目录里残留的 .tmp* 文件数（被强杀的 writer 留下的垃圾）
+    pub tmp_files: usize,
+    /// 上述文件占用的字节数
+    pub tmp_size: u64,
 }
 
 #[derive(serde::Serialize, Debug)]

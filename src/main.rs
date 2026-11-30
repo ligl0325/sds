@@ -2,7 +2,9 @@ use sds::backfill::backfill;
 use sds::embedding::{
     EmbedConfig, HttpEmbedder, SearchMode, format_vector_lines, try_query_vector,
 };
-use sds::index::{SdsIndex, SdsWriter};
+use sds::index::{
+    BatchOutcome, BatchStoreOptions, GC_MIN_AGE_SECS, SdsIndex, SdsWriter,
+};
 use sds::vector_store::VectorStore;
 use std::path::PathBuf;
 
@@ -78,6 +80,33 @@ enum Command {
         format: String,
     },
     Compact,
+    /// 批量写入（JSONL：每行一条记忆；每 N 行提交一次，避免每条一次 commit）
+    StoreBatch {
+        /// 文本来源默认值（行内 source 缺省时使用）
+        #[arg(long, default_value = "cli")]
+        source: String,
+        /// 标签默认值（行内 tags 缺省时使用）
+        #[arg(long, default_value = "")]
+        tags: String,
+        /// JSONL 文件路径；`-` 表示从标准输入读取
+        #[arg(long, default_value = "-")]
+        file: String,
+        /// 每多少行提交一次（0 表示只在结束时提交一次）
+        #[arg(long, default_value_t = 500)]
+        commit_every: usize,
+        /// 逐行输出 {line,id,outcome} 的 JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// 回收孤儿临时文件（.tmp*）与 tantivy 登记的垃圾文件
+    Gc {
+        /// 只统计不删除
+        #[arg(long)]
+        dry_run: bool,
+        /// JSON 输出
+        #[arg(long)]
+        json: bool,
+    },
     /// 导入目录下的所有 .md 文件到 sds（同 source+tags 覆盖旧版，文本未变则跳过）
     Import {
         /// 要导入的目录路径
@@ -425,6 +454,20 @@ fn main() -> anyhow::Result<()> {
         Command::Compact => {
             let mut writer = SdsWriter::open(&sds_dir)?;
             cmd_compact(&mut writer)
+        }
+        Command::StoreBatch {
+            source,
+            tags,
+            file,
+            commit_every,
+            json,
+        } => {
+            let mut writer = SdsWriter::open(&sds_dir)?;
+            cmd_store_batch(&mut writer, source, tags, file, *commit_every, *json)
+        }
+        Command::Gc { dry_run, json } => {
+            let mut writer = SdsWriter::open(&sds_dir)?;
+            cmd_gc(&mut writer, *dry_run, *json)
         }
         Command::Import { dir, source, tags } => {
             let mut writer = SdsWriter::open(&sds_dir)?;
@@ -950,5 +993,134 @@ fn cmd_migrate_sqlite(index: &mut SdsWriter, path: &str) -> anyhow::Result<()> {
         index.set_counter(max_id)?;
     }
     println!("✅ 迁移完成: {} 条记忆 (max_id={})", count, max_id);
+    Ok(())
+}
+
+
+/// JSONL 的一行；缺省字段回落到 CLI 参数。
+#[derive(serde::Deserialize)]
+struct BatchLine {
+    text: Option<String>,
+    source: Option<String>,
+    tags: Option<String>,
+    memory_type: Option<String>,
+    importance: Option<f64>,
+    dedupe: Option<bool>,
+    upsert_id: Option<u64>,
+}
+
+/// 批量写入：逐行读取 JSONL，每 `commit_every` 行提交一次。
+///
+/// 出错即停（返回非零），已提交的前缀保留——streaming 语义，见 `--help`。
+fn cmd_store_batch(
+    index: &mut SdsWriter,
+    cli_source: &str,
+    cli_tags: &str,
+    file: &str,
+    commit_every: usize,
+    json: bool,
+) -> anyhow::Result<()> {
+    use std::io::BufRead;
+
+    let reader: Box<dyn BufRead> = if file == "-" {
+        Box::new(std::io::stdin().lock())
+    } else {
+        let path = file.replace("~", &dirs::home_dir().unwrap().to_string_lossy());
+        let handle = std::fs::File::open(&path)
+            .map_err(|err| anyhow::anyhow!("无法打开 {path}: {err}"))?;
+        Box::new(std::io::BufReader::new(handle))
+    };
+
+    let mut inserted = 0usize;
+    let mut skipped = 0usize;
+    let mut replaced = 0usize;
+    let mut batches = 0usize;
+    let mut pending = 0usize;
+
+    for (offset, line) in reader.lines().enumerate() {
+        let lineno = offset + 1;
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parsed: BatchLine = serde_json::from_str(&line)
+            .map_err(|err| anyhow::anyhow!("第 {lineno} 行不是合法 JSON：{err}"))?;
+        let text = parsed.text.unwrap_or_default();
+        if text.trim().is_empty() {
+            anyhow::bail!("第 {lineno} 行 text 为空");
+        }
+        let source = parsed
+            .source
+            .unwrap_or_else(|| cli_source.to_string());
+        let tags = parsed.tags.unwrap_or_else(|| cli_tags.to_string());
+        let opts = BatchStoreOptions {
+            memory_type: parsed.memory_type.as_deref().unwrap_or("fact"),
+            importance: parsed.importance.unwrap_or(50.0),
+            dedupe: parsed.dedupe.unwrap_or(false),
+            upsert_id: parsed.upsert_id,
+        };
+
+        let outcome = index
+            .batch_store_with_options(&text, &source, &tags, &opts)
+            .map_err(|err| anyhow::anyhow!("第 {lineno} 行写入失败：{err}"))?;
+        match &outcome {
+            BatchOutcome::Inserted(_) => inserted += 1,
+            BatchOutcome::Skipped(_) => skipped += 1,
+            BatchOutcome::Replaced(_) => replaced += 1,
+        }
+        if json {
+            println!(
+                "{{\"line\":{},\"id\":{},\"outcome\":\"{}\"}}",
+                lineno,
+                outcome.memory().id,
+                outcome.kind()
+            );
+        }
+
+        pending += 1;
+        if commit_every > 0 && pending >= commit_every {
+            index.commit()?;
+            batches += 1;
+            pending = 0;
+        }
+    }
+    if pending > 0 {
+        index.commit()?;
+        batches += 1;
+    }
+
+    println!(
+        "✅ 批量写入完成: 新增 {} / 跳过 {} / 覆盖 {} / 提交 {} 批",
+        inserted, skipped, replaced, batches
+    );
+    Ok(())
+}
+
+/// 回收孤儿临时文件。
+fn cmd_gc(index: &mut SdsWriter, dry_run: bool, json: bool) -> anyhow::Result<()> {
+    let stats = index.gc(dry_run, std::time::Duration::from_secs(GC_MIN_AGE_SECS))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&stats)?);
+        return Ok(());
+    }
+    let mb = |bytes: u64| bytes as f64 / 1048576.0;
+    println!("🧹 临时文件回收{}", if dry_run { "（预演）" } else { "" });
+    println!(
+        "   tantivy 登记回收: {} 个文件",
+        stats.gc_collected
+    );
+    println!(
+        "   兜底扫描 .tmp*: {} 个文件 / {:.1} MB",
+        stats.swept_files,
+        mb(stats.swept_bytes)
+    );
+    println!(
+        "   剩余 .tmp*: {} 个 / {:.1} MB",
+        stats.remaining_tmp_files,
+        mb(stats.remaining_tmp_bytes)
+    );
+    if dry_run {
+        println!("   （预演模式未删除任何文件，去掉 --dry-run 执行）");
+    }
     Ok(())
 }
