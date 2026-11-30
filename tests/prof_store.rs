@@ -35,7 +35,11 @@ fn profile_store_phases() {
 
         let t = Instant::now();
         writer
-            .batch_store(&format!("耗时探针第{i}条 北道私埠候石船 角票断齿三道"), "prof", "prof")
+            .batch_store(
+                &format!("耗时探针第{i}条 北道私埠候石船 角票断齿三道"),
+                "prof",
+                "prof",
+            )
             .unwrap();
         write_only.push(t.elapsed().as_secs_f64() * 1000.0);
 
@@ -54,5 +58,8 @@ fn profile_store_phases() {
     println!("  open_writer   : {:8.1}", med(&mut open_writer));
     println!("  write_only    : {:8.1}", med(&mut write_only));
     println!("  commit        : {:8.1}", med(&mut commit_only));
-    println!("  合计          : {:8.1}", med(&mut open_writer) + med(&mut write_only) + med(&mut commit_only));
+    println!(
+        "  合计          : {:8.1}",
+        med(&mut open_writer) + med(&mut write_only) + med(&mut commit_only)
+    );
 }

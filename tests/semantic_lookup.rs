@@ -106,7 +106,11 @@ fn semantic_search_filters_before_truncate() -> anyhow::Result<()> {
         let mut writer = SdsWriter::open(&dir)?;
         for i in 0..5 {
             let tags = if i == 0 { "目标" } else { "其他" };
-            ids.push(writer.batch_store(&format!("语义候选{i}"), "test", tags)?.id);
+            ids.push(
+                writer
+                    .batch_store(&format!("语义候选{i}"), "test", tags)?
+                    .id,
+            );
         }
         writer.commit()?;
     }

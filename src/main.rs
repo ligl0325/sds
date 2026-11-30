@@ -2,9 +2,7 @@ use sds::backfill::backfill;
 use sds::embedding::{
     EmbedConfig, HttpEmbedder, SearchMode, format_vector_lines, try_query_vector,
 };
-use sds::index::{
-    BatchOutcome, BatchStoreOptions, GC_MIN_AGE_SECS, SdsIndex, SdsWriter,
-};
+use sds::index::{BatchOutcome, BatchStoreOptions, GC_MIN_AGE_SECS, SdsIndex, SdsWriter};
 use sds::vector_store::VectorStore;
 use std::path::PathBuf;
 
@@ -996,7 +994,6 @@ fn cmd_migrate_sqlite(index: &mut SdsWriter, path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-
 /// JSONL 的一行；缺省字段回落到 CLI 参数。
 #[derive(serde::Deserialize)]
 struct BatchLine {
@@ -1026,8 +1023,8 @@ fn cmd_store_batch(
         Box::new(std::io::stdin().lock())
     } else {
         let path = file.replace("~", &dirs::home_dir().unwrap().to_string_lossy());
-        let handle = std::fs::File::open(&path)
-            .map_err(|err| anyhow::anyhow!("无法打开 {path}: {err}"))?;
+        let handle =
+            std::fs::File::open(&path).map_err(|err| anyhow::anyhow!("无法打开 {path}: {err}"))?;
         Box::new(std::io::BufReader::new(handle))
     };
 
@@ -1049,9 +1046,7 @@ fn cmd_store_batch(
         if text.trim().is_empty() {
             anyhow::bail!("第 {lineno} 行 text 为空");
         }
-        let source = parsed
-            .source
-            .unwrap_or_else(|| cli_source.to_string());
+        let source = parsed.source.unwrap_or_else(|| cli_source.to_string());
         let tags = parsed.tags.unwrap_or_else(|| cli_tags.to_string());
         let opts = BatchStoreOptions {
             memory_type: parsed.memory_type.as_deref().unwrap_or("fact"),
@@ -1105,10 +1100,7 @@ fn cmd_gc(index: &mut SdsWriter, dry_run: bool, json: bool) -> anyhow::Result<()
     }
     let mb = |bytes: u64| bytes as f64 / 1048576.0;
     println!("🧹 临时文件回收{}", if dry_run { "（预演）" } else { "" });
-    println!(
-        "   tantivy 登记回收: {} 个文件",
-        stats.gc_collected
-    );
+    println!("   tantivy 登记回收: {} 个文件", stats.gc_collected);
     println!(
         "   兜底扫描 .tmp*: {} 个文件 / {:.1} MB",
         stats.swept_files,

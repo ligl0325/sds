@@ -319,6 +319,7 @@ impl QueryVectorPlan {
 
 /// 为单条查询文本生成向量；任何失败都视为 embedding 不可用。
 pub fn build_query_vector(cfg: EmbedConfig, query: &str) -> anyhow::Result<Vec<f32>> {
+    let query = crate::index::clamp_query(query);
     use crate::embedding::Embedder;
 
     let embedder = HttpEmbedder::new(cfg)?;

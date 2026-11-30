@@ -27,6 +27,20 @@ const AUTO_COMPACT_MERGE_TAKE: usize = 8;
 const AUTO_COMPACT_MAX_ROUNDS: usize = 2;
 /// 单次布尔删除查询的最大子句数（tantivy 默认上限 1024，留足余量）。
 const BOOL_QUERY_CHUNK: usize = 500;
+/// 查询词长度上限（字符）。
+///
+/// 无空格的中文查询会被 tantivy 解析成**短语查询**，短语越长越慢：
+/// 压测里 8000 字（约 4000 词）要 ~3 s，128 字已远超正常检索所需。
+pub const MAX_QUERY_CHARS: usize = 128;
+
+/// 把查询词截到 `MAX_QUERY_CHARS` 个字符以内（按字符截，不切坏 UTF-8）。
+pub fn clamp_query(query: &str) -> &str {
+    match query.char_indices().nth(MAX_QUERY_CHARS) {
+        Some((idx, _)) => &query[..idx],
+        None => query,
+    }
+}
+
 /// `id` 字段名（schema 里是 u64 FAST|STORED，fast field 列按名字取）。
 const ID_FIELD_NAME: &str = "id";
 /// `gc` 默认可回收的最小文件年龄（秒）：留出余量，避免误删活跃 writer 的临时文件。
@@ -278,8 +292,9 @@ impl SdsIndex {
         let mut sub_queries: Vec<(Box<dyn tantivy::query::Query>, Occur)> = Vec::new();
 
         let text_parser = QueryParser::for_index(&self.index, vec![self.fields.text_lower]);
+        let query_lower = query.to_lowercase();
         sub_queries.push((
-            parse_query_with_literal_fallback(&text_parser, &query.to_lowercase())?,
+            parse_query_with_literal_fallback(&text_parser, clamp_query(&query_lower))?,
             Occur::Must,
         ));
 
