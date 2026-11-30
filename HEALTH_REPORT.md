@@ -118,8 +118,12 @@
 2. 单条 store 的约 100 ms 下限来自「每次命令都要 open + commit」：open 33 ms（metadata 1.4 MB + vectors 27 MB）、commit 19 ms、进程启动。要再降需要常驻守护进程，不在本轮。
 3. `tests/prof_store.rs` 是 `#[ignore]` 的阶段剖析探针（`SDS_PROF_DIR` 指向副本 + `cargo test --release --test prof_store -- --ignored --nocapture`），排障时可复用。
 
-### MCP 部署现状
+### MCP 部署现状（已完成）
 
-`~/.local/bin/sds-mcp` 已是新版本；但正在运行的两个 `sds-mcp` 是 `hermes-gateway.service` 的子进程（已运行 2 天 3 小时），仍是旧代码。
-网关没有「只重启 MCP 子进程」的命令，需要 `systemctl --user restart hermes-gateway.service`（会中断该网关下的会话），或等下次网关重启自动生效。
+19:10 执行 `systemctl --user restart hermes-gateway.service` 完成切换：
+
+- 网关旧进程 pid 1561（已跑 2 天 3 小时、3.5 GB 峰值内存）退出，新进程 137923 起来；
+- 网关重拉了 2 个 `sds-mcp` 子进程（138058 / 138106），`/proc/<pid>/exe` 的 SHA-256 与 `~/.local/bin/sds-mcp` 一致（`5b9fe222…`），
+  **不再是 `(deleted)` 的旧 inode**，即通知修复与按 id 取回都已生效；
+- 代价：该网关下的会话会被中断一次（本次已知并接受）。
 
