@@ -86,8 +86,11 @@ impl VectorStore {
             );
         }
         let mut data = Vec::with_capacity(expected);
-        for chunk in floats.chunks_exact(4) {
-            data.push(f32::from_le_bytes(chunk.try_into()?));
+        // 上面已校验过长度是 4 的整数倍，余数必然为空。
+        let (chunks, tail) = floats.as_chunks::<4>();
+        debug_assert!(tail.is_empty());
+        for chunk in chunks {
+            data.push(f32::from_le_bytes(*chunk));
         }
 
         let idx: IdsFile = serde_json::from_slice(&std::fs::read(&idx_path)?)?;
