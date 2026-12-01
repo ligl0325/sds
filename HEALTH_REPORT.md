@@ -175,3 +175,40 @@ python3 scripts/stress.py --bin ./target/release/sds --docs 20000 --out docs/str
 
 压测数据全部写在 `/tmp/sds_stress_home`（脚本退出即删），不碰 `~/.sds`。
 
+---
+
+## 2026-12-01 第五轮（升级 Rust 1.100.1）
+
+**总评**：✅ 工具链 1.96.0 → **1.100.1**；只触发一条新 clippy lint，已修；fmt/clippy/测试/发布构建全绿
+
+### 1.100 里与本项目相关的部分
+
+| 变化 | 对本项目的影响 |
+|---|---|
+| `!`（never）类型全面稳定、`Infallible` 变成别名 | 我们是 **edition 2024**，不受“旧 edition 回退到 `()`”那段破坏性变更影响；代码里没有 `Infallible` |
+| Allocator API（`Vec`/`Box` 自定义分配器） | 暂不需要；索引与向量都是普通 `Vec` |
+| `core::mem::DropGuard` / `core::mem::conjure_zst` | 暂无合适落点（`gc` 的清理是显式流程，不需要 guard） |
+| Cargo 报告未使用依赖 | 已核：`cargo build --all-targets` **零** unused dependency 警告 |
+| Cargo build-dir 哈希布局调整 | 只影响构建缓存目录，不影响产物 |
+| Cargo min-publish-age（依赖冷却期） | **建议但未启用**：见下 |
+
+### 升级动作
+
+1. `rustup toolchain install 1.100.1`（minimal + clippy + rustfmt）；
+2. `rust-toolchain.toml` → `channel = "1.100.1"`；
+3. `.github/workflows/{ci,release}.yml` → `toolchain: 1.100.1`；
+4. 修新 clippy lint：`src/vector_store.rs` 的 `floats.chunks_exact(4)` → `floats.as_chunks::<4>()`（长度已校验，余数必空，加 `debug_assert`）；
+5. 校验：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（41 单元 + 61 集成）、`cargo build --release` 全绿；
+6. 冒烟：新二进制 `store` / `search` / `status` 正常，产物 8,882,192 字节。
+
+### 可选建议（未执行，需拍板）
+
+在 `.cargo/config.toml` 开依赖冷却期，降低“刚发布的恶意版本”命中概率：
+
+```toml
+[registry]
+global-min-publish-age = "3 days"
+```
+
+注意它会改变依赖解析结果（新版本要满 3 天才进 `Cargo.lock`），紧急升级需用 `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow` 绕过。
+

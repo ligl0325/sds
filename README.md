@@ -276,6 +276,7 @@ python3 scripts/stress.py --bin ./target/release/sds --docs 20000 --out docs/str
 
 ## 技术栈
 
+- **工具链**：Rust 1.100.1（edition 2024，`rust-toolchain.toml` 钉版本）
 - **引擎**：Tantivy 0.26（Rust 全文检索引擎）
 - **分词**：cang-jie（jieba 中文分词）
 - **排序**：BM25
