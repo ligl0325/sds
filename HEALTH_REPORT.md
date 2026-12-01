@@ -212,3 +212,35 @@ global-min-publish-age = "3 days"
 
 注意它会改变依赖解析结果（新版本要满 3 天才进 `Cargo.lock`），紧急升级需用 `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow` 绕过。
 
+---
+
+## 2026-12-01 第六轮（依赖冷却期 + 本机 git 拉取链路）
+
+**总评**：✅ 开启 Cargo 依赖冷却期；顺带修好本机 `cargo update` 拉不了 git 依赖的问题
+
+### 做了什么
+
+1. 新增 `.cargo/config.toml`：
+   - `[registry] global-min-publish-age = "3 days"`（依赖冷却期，Rust 1.100 起稳定）
+   - `[net] git-fetch-with-cli = true`（本机 libgit2 的 ssh-agent 认证不可用，只能走系统 git）
+2. 修本机 git 链路：GitHub 的 HTTPS 地址原先被全局改写成 `git@github.com:`（SSH 22），而 22 端口不通。
+   改成**单跳**改写 `https://github.com/` → `ssh://git@ssh.github.com:443/`，并在 `~/.ssh/known_hosts`
+   补了不带端口的 `ssh.github.com` 条目（libgit2 按裸主机名查 key）。
+   原配置备份在 `~/.gitconfig.bak-20261201`。
+
+### 验证证据
+
+| 验证 | 结果 |
+|---|---|
+| 冷却期 9999 天 | `cargo generate-lockfile` 失败，逐版本报 `too new (published N days ago, minimum age 9999 days)` |
+| 冷却期 3 天（实际配置） | 正常锁定：`Locking 6 packages to highest Rust 1.100.1 compatible versions as of 3 days ago` |
+| `cargo update --dry-run` | 链路通了，能列出可升级版本（未实际改动 `Cargo.lock`） |
+| `cargo test` / `clippy -D warnings` | 全绿，`Cargo.lock` 无变化 |
+
+### 注意
+
+- 冷却期只影响**新解析**的版本，已锁定的依赖照常使用；
+- 紧急升级用 `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow` 单次绕过；
+- `cargo install` 不受限；
+- `git-fetch-with-cli = true` 是项目级配置，CI 上同样有效（runner 自带 git）。
+

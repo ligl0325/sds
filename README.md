@@ -270,6 +270,28 @@ python3 scripts/stress.py --bin ./target/release/sds --docs 20000 --out docs/str
 | `tests/gc.rs` | 孤儿临时文件回收、太新的不动、dry-run 只报不删 |
 | `tests/query_limits.rs` | 查询词 128 字上限（无空格超长串按短语解析的代价） |
 
+## 依赖与供应链
+
+`.cargo/config.toml` 里固定了两条与本项目相关的策略：
+
+```toml
+[registry]
+global-min-publish-age = "3 days"   # 依赖冷却期（Rust 1.100+）
+
+[net]
+git-fetch-with-cli = true           # 用系统 git 拉 git 依赖（libgit2 的 ssh-agent 认证不可用）
+```
+
+**冷却期**让 Cargo 只采用发布满 3 天的版本，降低「刚发布的恶意版本」被打进 `Cargo.lock` 的概率；
+已锁定的版本不受影响。急用新版本时单次绕过：
+
+```bash
+CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update <crate> --precise <version>
+```
+
+`cargo install` 不受该限制。验证方式：把冷却期临时改成 `9999 days` 再跑 `cargo generate-lockfile`，
+应报 `version x.y.z is too new (published N days ago, minimum age 9999 days)`。
+
 ## Schema版本
 
 当前Schema为v1，版本记录在 `~/.sds/schema_version`。没有版本文件的早期索引按兼容v1读取；未来遇到高于当前程序的版本会拒绝写入并提示升级，避免静默破坏数据。
