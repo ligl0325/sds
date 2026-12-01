@@ -1,0 +1,15 @@
+# Cargo 依赖冷却期：新发布的 crate 版本要满 3 天才参与解析，
+# 降低「刚发布的恶意版本」被打进 Cargo.lock 的概率（Rust 1.100 起稳定）。
+#
+# 注意：
+# - 已经写进 Cargo.lock 的版本不受影响，锁文件不会因此变动；
+# - 急用某个新版本时可单次绕过：
+#     CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update <crate> --precise <ver>
+# - `cargo install` 不受此限制。
+[registry]
+global-min-publish-age = "3 days"
+
+# 本机 libgit2 的 ssh-agent 认证不可用（ssh.github.com:443 只能走 OpenSSH CLI），
+# 让 cargo 用系统 git 拉取 git 依赖。
+[net]
+git-fetch-with-cli = true
